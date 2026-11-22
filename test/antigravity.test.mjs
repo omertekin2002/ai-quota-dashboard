@@ -225,3 +225,59 @@ test('bad credential files yield a useful error without making requests', async 
   assert.match(account.error, /Could not read the saved Antigravity login/);
   assert.ok(!account.windows);
 });
+
+// Newer Antigravity runtimes save antigravity-oauth-token without the OAuth client; the dashboard's settings supply it.
+async function newerProfile(f, name = 'newer', value = { token: { access_token: 'PRIVATE-OLD-ACCESS', token_type: 'Bearer',
+  refresh_token: 'PRIVATE-NEW-REFRESH', expiry: new Date(NOW - 60_000).toISOString(), expires_in: 3599 }, auth_method: 'consumer', id_token_email: 'agy@example.com' }) {
+  const dir = path.join(f.t3StateDir, 'providers', 'antigravity', name, 'antigravity-acp');
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, 'antigravity-oauth-token'), JSON.stringify(value));
+  await writeFile(path.join(dir, 'settings.json'), JSON.stringify({ auth: { type: 'oauth-personal' } }));
+  return dir;
+}
+
+test('a newer antigravity-oauth-token login is renewed with the configured OAuth client and read without a project', async (t) => {
+  const f = await fixture(t);
+  await newerProfile(f);
+  const client = { id: 'agy-client', secret: 'PRIVATE-AGY-SECRET' };
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push(url);
+    if (url === 'https://oauth2.googleapis.com/token') {
+      assert.deepEqual(Object.fromEntries(init.body), { client_id: 'agy-client', client_secret: 'PRIVATE-AGY-SECRET', refresh_token: 'PRIVATE-NEW-REFRESH', grant_type: 'refresh_token' });
+      return Response.json({ access_token: 'PRIVATE-ACCESS-1', expires_in: 3600 });
+    }
+    if (url === 'https://www.googleapis.com/oauth2/v2/userinfo') return Response.json({ email: 'agy@example.com' });
+    assert.deepEqual(JSON.parse(init.body), {}, 'no project in the newer file');
+    assert.equal(init.headers.Authorization, 'Bearer PRIVATE-ACCESS-1', 'the stored access token is never used');
+    return Response.json(summary(bucket('gemini-5h', 0.4)));
+  };
+  const [account] = await createAntigravityCollector({ t3StateDir: f.t3StateDir, oauthClient: client, fetchImpl, now: f.now })();
+  assert.equal(account.error, undefined);
+  assert.equal(account.email, 'agy@example.com');
+  assert.deepEqual(account.windows.map((w) => [w.label, Math.round(w.usedPct)]), [['Gemini · 5-hour', 60]]);
+  assert.equal(calls.filter((u) => u === 'https://oauth2.googleapis.com/token').length, 1);
+
+  // The same login in another profile shows once; an older acp_token.json in a profile still wins over the newer file.
+  await newerProfile(f, 'newer-copy');
+  assert.equal(antigravityCredentials(f.t3StateDir, client).length, 1);
+  const both = await newerProfile(f, 'both');
+  await writeFile(path.join(both, 'acp_token.json'), JSON.stringify(token));
+  const creds = antigravityCredentials(f.t3StateDir, client);
+  assert.deepEqual(creds.map((c) => c.token.refresh_token).sort(), ['PRIVATE-NEW-REFRESH', 'PRIVATE-REFRESH-TOKEN']);
+});
+
+test('a newer login without a configured OAuth client says what to set and makes no request', async (t) => {
+  const f = await fixture(t);
+  await newerProfile(f);
+  const fetchImpl = async () => assert.fail('no request without an OAuth client');
+  for (const oauthClient of [null, { id: 'agy-client' }, { id: '', secret: 'x' }]) {
+    const [account] = await createAntigravityCollector({ t3StateDir: f.t3StateDir, oauthClient, fetchImpl, now: f.now })();
+    assert.match(account.error, /ANTIGRAVITY_OAUTH_CLIENT_ID and ANTIGRAVITY_OAUTH_CLIENT_SECRET/);
+    assert.ok(!JSON.stringify(account).includes('PRIVATE'), 'no token in the card');
+  }
+  // An unreadable newer file is reported like an unreadable older one.
+  await newerProfile(f, 'broken', { token: {} });
+  const accounts = await createAntigravityCollector({ t3StateDir: f.t3StateDir, oauthClient: { id: 'a', secret: 'b' }, fetchImpl: async () => Response.json({}), now: f.now })();
+  assert.ok(accounts.some((a) => /Could not read the saved Antigravity login/.test(a.error || '')));
+});

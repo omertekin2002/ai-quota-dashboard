@@ -114,6 +114,7 @@ async function main(argv = process.argv) {
     authDir: expand(process.env.CLIPROXY_AUTH_DIR || '~/.cli-proxy-api'),
     codexHome: expand(process.env.CODEX_HOME || '~/.codex'),
     t3StateDir: expand(process.env.T3_STATE_DIR || '~/.t3/userdata'),
+    antigravityClient: { id: process.env.ANTIGRAVITY_OAUTH_CLIENT_ID, secret: process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET },
     lastGoodFile: path.join(HERE, '.cache', 'last-good.json'),
   });
 

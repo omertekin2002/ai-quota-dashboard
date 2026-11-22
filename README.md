@@ -156,13 +156,15 @@ Accounts are discovered automatically. Claude/Codex accounts are grouped across 
 |---|---|
 | Claude | macOS Keychain item `Claude Code-credentials`, `~/.claude/.credentials.json`, CLIProxyAPI `claude-*.json` |
 | ChatGPT / Codex | `~/.codex/auth.json`, CLIProxyAPI `codex-*.json` |
-| Antigravity | T3 Code profiles at `~/.t3/userdata/providers/antigravity/*/antigravity-acp/acp_token.json` (personal Google OAuth) |
+| Antigravity | T3 Code profiles at `~/.t3/userdata/providers/antigravity/*/antigravity-acp/acp_token.json`, or `antigravity-oauth-token` from newer runtimes (personal Google OAuth) |
 
 CLIProxyAPI is optional. The dashboard only reads its auth folder (`~/.cli-proxy-api`, the one VibeProxy uses). When the proxy is running, it keeps those tokens fresh.
 
 Usage numbers come from `api.anthropic.com/api/oauth/usage` and `chatgpt.com/backend-api/wham/usage`. These are the same endpoints the Claude Code and Codex apps call. They're unofficial and may change.
 
 Antigravity quotas are collected directly from Google's `v1internal:retrieveUserQuotaSummary` API on `daily-cloudcode-pa.googleapis.com` and `cloudcode-pa.googleapis.com`, using the login T3 already saved. T3 does not need to be running. The collector reads both endpoints and keeps the higher usage for duplicate buckets; older accounts fall back to `fetchAvailableModels`. Cards show Gemini, Gemini Argon, and shared Claude/GPT buckets as reported, including their five-hour and weekly windows. Legacy model quotas without a reported cadence get no invented window length, billing cycle, or pace projection. Untouched buckets with a moving reset of now plus the window length get no countdown.
+
+Newer Antigravity runtimes save the login as `antigravity-oauth-token`, which has the refresh token but not the OAuth client it was issued to. For those, set `ANTIGRAVITY_OAUTH_CLIENT_ID` and `ANTIGRAVITY_OAUTH_CLIENT_SECRET` to the runtime's client, which is embedded in Google's runtime binary like any desktop app's. The client ID is the `client_id` in the runtime's sign-in link. Without them the card says which settings are missing. A profile that has both files uses `acp_token.json`.
 
 The collector renews Google's access token using the saved refresh token and retains it only in memory, until one minute before expiry. It never writes to T3's login files, launches AGY, or makes a model request. Account email is optional and comes from Google's user-info endpoint. Requests use fixed Google destinations, reject redirects, time out after 10 seconds each, and have a 30-second total budget per login. Missing/malformed quota responses retain the last successful reading with a stale warning. Enterprise, API-key, and gateway logins are not collected. These Google quota APIs are internal and may change.
 
@@ -225,5 +227,6 @@ systemctl --user disable --now ai-quota-dashboard-update.timer  # pause it
 | `CLIPROXY_AUTH_DIR` | `~/.cli-proxy-api` |
 | `CODEX_HOME` | `~/.codex` |
 | `T3_STATE_DIR` | `~/.t3/userdata` — dashboard override for discovering saved Antigravity logins |
+| `ANTIGRAVITY_OAUTH_CLIENT_ID`, `ANTIGRAVITY_OAUTH_CLIENT_SECRET` | (empty) — the OAuth client for `antigravity-oauth-token` logins, which don't include it |
 | `ALLOWED_HOSTS` | (empty) — comma-separated extra hostnames to accept, e.g. your Tailscale MagicDNS name |
 | `AGENTCTL` | `~/.local/bin/agentctl` — the build-workflow CLI the pipeline panel runs |

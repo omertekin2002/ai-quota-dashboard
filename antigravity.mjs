@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 const ENDPOINTS = ['https://daily-cloudcode-pa.googleapis.com', 'https://cloudcode-pa.googleapis.com'];
 const DURATIONS = { '5h': 18000, weekly: 604800 };
 const LOGIN_ERROR = 'Google login expired or was revoked. Sign in to Antigravity again in T3 Code.';
+const CLIENT_ERROR = 'This Antigravity login needs its OAuth client to be renewed: set ANTIGRAVITY_OAUTH_CLIENT_ID and ANTIGRAVITY_OAUTH_CLIENT_SECRET.';
 const digest = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const nonempty = (s) => typeof s === 'string' && s.trim().length > 0;
 const list = (v) => Array.isArray(v) ? v : [];
@@ -17,7 +18,25 @@ function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
 }
 
-export function antigravityCredentials(t3StateDir) {
+// Reads a profile's login. Older Antigravity runtimes save acp_token.json with the OAuth client in it. Newer ones
+// save antigravity-oauth-token, { token: { access_token, refresh_token, expiry }, auth_method }, without the client,
+// so `oauthClient` ({ id, secret }, from ANTIGRAVITY_OAUTH_CLIENT_ID and _SECRET) supplies it.
+function readLogin(dir, oauthClient) {
+  const legacy = path.join(dir, 'acp_token.json');
+  if (fs.existsSync(legacy)) {
+    const token = readJson(legacy);
+    const valid = token && ['client_id', 'client_secret', 'refresh_token'].every((k) => nonempty(token[k]));
+    return { file: legacy, token: valid ? token : null, project: nonempty(token?.project_id) ? token.project_id : null };
+  }
+  const file = path.join(dir, 'antigravity-oauth-token');
+  if (!fs.existsSync(file)) return null;
+  const refresh = readJson(file)?.token?.refresh_token;
+  if (!nonempty(refresh)) return { file, token: null, project: null };
+  if (!nonempty(oauthClient?.id) || !nonempty(oauthClient?.secret)) return { file, token: null, project: null, error: CLIENT_ERROR };
+  return { file, token: { client_id: oauthClient.id, client_secret: oauthClient.secret, refresh_token: refresh }, project: null };
+}
+
+export function antigravityCredentials(t3StateDir, oauthClient = null) {
   const root = path.join(t3StateDir, 'providers', 'antigravity');
   let entries;
   try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { return []; }
@@ -28,15 +47,13 @@ export function antigravityCredentials(t3StateDir) {
     const authType = readJson(path.join(dir, 'settings.json'))?.auth?.type;
     // The personal token file is not the credential source for enterprise/API-key logins.
     if (authType && authType !== 'oauth-personal') continue;
-    const file = path.join(dir, 'acp_token.json');
-    if (!fs.existsSync(file)) continue;
-    const token = readJson(file);
-    const valid = token && ['client_id', 'client_secret', 'refresh_token'].every((k) => nonempty(token[k]));
-    const project = nonempty(token?.project_id) ? token.project_id : null;
+    const login = readLogin(dir, oauthClient);
+    if (!login) continue;
+    const { file, token, project, error } = login;
     // Include the login, not just the profile path: switching accounts must never revive
     // another account's last-good reading. Identical logins across profiles show once.
-    const key = digest(valid ? JSON.stringify([token.client_id, token.refresh_token, project]) : file);
-    credentials.set(key, { key, token: valid ? token : null, project });
+    const key = digest(token ? JSON.stringify([token.client_id, token.refresh_token, project]) : file);
+    credentials.set(key, { key, token, project, ...(error ? { error } : {}) });
   }
   return [...credentials.values()];
 }
@@ -103,7 +120,7 @@ export function antigravityModelWindows(response) {
 
 // The options also allow short timeouts in tests. All destinations are fixed, including
 // OAuth: token_uri and other URLs in credential files are never followed.
-export function createAntigravityCollector({ t3StateDir, fetchImpl = fetch, now = Date.now,
+export function createAntigravityCollector({ t3StateDir, oauthClient = null, fetchImpl = fetch, now = Date.now,
   platform = process.platform, requestTimeoutMs = 10_000, accountTimeoutMs = 30_000 }) {
   const accessTokens = new Map();
   async function request(url, init, signal) {
@@ -125,7 +142,7 @@ export function createAntigravityCollector({ t3StateDir, fetchImpl = fetch, now 
   async function readAccount(cred) {
     const base = { id: `antigravity:${cred.key.slice(0, 24)}`, provider: 'antigravity', name: 'Antigravity',
       email: accessTokens.get(cred.key)?.email || null, plan: null, sources: ['T3 Code'] };
-    if (!cred.token) return { ...base, error: 'Could not read the saved Antigravity login. Sign in again in T3 Code.' };
+    if (!cred.token) return { ...base, error: cred.error || 'Could not read the saved Antigravity login. Sign in again in T3 Code.' };
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), accountTimeoutMs);
     const { signal } = controller;
@@ -186,7 +203,7 @@ export function createAntigravityCollector({ t3StateDir, fetchImpl = fetch, now 
   }
 
   return async function collectAntigravity() {
-    const credentials = antigravityCredentials(t3StateDir);
+    const credentials = antigravityCredentials(t3StateDir, oauthClient);
     const present = new Set(credentials.map((c) => c.key));
     for (const key of accessTokens.keys()) if (!present.has(key)) accessTokens.delete(key);
     // Like the other providers, bound the work by collecting saved logins in order.

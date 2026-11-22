@@ -347,6 +347,7 @@ export function createQuotaCollector({
   authDir = path.join(home, '.cli-proxy-api'),
   codexHome = path.join(home, '.codex'),
   t3StateDir = path.join(home, '.t3', 'userdata'),
+  antigravityClient = null, // { id, secret } for Antigravity logins saved without their OAuth client
   platform = process.platform,
   fetchImpl = fetch,
   now = Date.now,
@@ -354,7 +355,7 @@ export function createQuotaCollector({
 } = {}) {
   const env = { home, authDir, codexHome, platform, fetchImpl, now };
   const profileCache = new Map();
-  const fetchAntigravity = createAntigravityCollector({ t3StateDir, fetchImpl, now, platform });
+  const fetchAntigravity = createAntigravityCollector({ t3StateDir, oauthClient: antigravityClient, fetchImpl, now, platform });
   let lastGood = (lastGoodFile && readJson(lastGoodFile)) || {};
   // Written atomically (tmp file + rename) and private, since it holds account emails. A failed save
   // only loses the fallback for the next restart, so it's logged and the live readings are still served.
