@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm, chmod } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { command, createWorkspaceMonitor, monitoredServices, probeInternet } from '../workspace.mjs';
+import { command, createWorkspaceMonitor, monitoredServices, parseWindowsSensors, POWERSHELL, probeInternet } from '../workspace.mjs';
 import { readFeatures } from '../features.mjs';
 
 async function fixture(t, files = {}) {
@@ -22,13 +22,8 @@ async function fixture(t, files = {}) {
   };
 }
 
-test('reads battery, AC, hottest CPU sensor, and memory available for actual work', async (t) => {
+test('reads the hottest CPU sensor and memory available for actual work', async (t) => {
   const monitor = createWorkspaceMonitor(await fixture(t, {
-    'sys/class/power_supply/BAT1/type': 'Battery',
-    'sys/class/power_supply/BAT1/capacity': '73',
-    'sys/class/power_supply/BAT1/status': 'Charging',
-    'sys/class/power_supply/ACAD/type': 'Mains',
-    'sys/class/power_supply/ACAD/online': '1',
     'sys/class/hwmon/hwmon4/name': 'k10temp',
     'sys/class/hwmon/hwmon4/temp1_input': '52125',
     'sys/class/hwmon/hwmon4/temp2_input': '61000',
@@ -43,8 +38,8 @@ test('reads battery, AC, hottest CPU sensor, and memory available for actual wor
   const result = await monitor();
   assert.equal(result.model, 'HP test laptop');
   assert.equal(result.uptimeSec, 12345.67);
-  assert.equal(result.power.acOnline, true);
-  assert.deepEqual(result.power.batteries, [{ name: 'BAT1', percent: 73, status: 'Charging' }]);
+  assert.equal(result.power, undefined);
+  assert.equal(result.wsl, false);
   assert.deepEqual(result.temperatures.map((s) => [s.name, s.celsius]), [['CPU', 61], ['SSD', 33.85]]);
   assert.equal(result.temperatures[0].criticalCelsius, 95);
   assert.equal(result.memory.usedBytes, 5000 * 1024);
@@ -54,12 +49,74 @@ test('reads battery, AC, hottest CPU sensor, and memory available for actual wor
 
 test('missing hardware and unavailable commands stay unknown rather than healthy or zero', async (t) => {
   const result = await createWorkspaceMonitor(await fixture(t))();
-  assert.deepEqual(result.power, { acOnline: null, batteries: [] });
   assert.deepEqual(result.temperatures, []);
   assert.equal(result.memory, null);
   assert.equal(result.internet.state, 'unknown');
   assert.equal(result.internet.networkName, null);
   assert.ok(result.services.every((s) => s.state === 'unknown'));
+});
+
+// What LibreHardwareMonitor's WMI classes give the PowerShell query, as it prints them.
+const LHM = JSON.stringify({ zones: [], sensors: [
+  { hardware: '/amdcpu/0', type: 'Cpu', value: 48.25 }, { hardware: '/amdcpu/0', type: 'Cpu', value: 51.5 },
+  { hardware: '/amdcpu/0', type: 'Cpu', value: null }, { hardware: '/gpu-amd/0', type: 'GpuAmd', value: 40 },
+  { hardware: '/nvme/0', type: 'Storage', value: 38 }, { hardware: '/nvme/1', type: 'Storage', value: 36 },
+  { hardware: '/lpc/nct6798d', type: 'SuperIO', value: 30 }, { hardware: '/amdcpu/0', type: 'Cpu', value: 400 },
+] });
+
+test('under WSL, with no Linux sensors, temperatures come from Windows through PowerShell', async (t) => {
+  const calls = [];
+  let now = 1_800_000_000_000, answer = `\uFEFF${LHM}\r\n`;
+  const options = await fixture(t, { 'proc/sys/kernel/osrelease': '6.18.58.1-microsoft-standard-WSL2' });
+  const monitor = createWorkspaceMonitor({ ...options, now: () => now,
+    run: async (file, args, opts) => { if (file === POWERSHELL) { calls.push({ args, opts }); return answer; } return null; } });
+  const result = await monitor();
+  assert.equal(result.wsl, true);
+  // The hottest plausible reading per device, CPU first; the Super I/O chip's board sensors aren't CPU, GPU or SSD.
+  assert.deepEqual(result.temperatures.map((s) => [s.name, s.celsius, s.criticalCelsius]),
+    [['CPU', 51.5, null], ['GPU', 40, null], ['SSD', 38, null], ['SSD', 36, null]]);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args.slice(0, 3), ['-NoProfile', '-NonInteractive', '-EncodedCommand']);
+  const script = Buffer.from(calls[0].args[3], 'base64').toString('utf16le');
+  assert.ok(script.includes('root/LibreHardwareMonitor') && script.includes("SensorType='Temperature'"), script);
+  assert.equal(calls[0].opts.timeout, 10_000);
+
+  // LibreHardwareMonitor stops: Windows' ACPI zones, in tenths of a kelvin, are next; none means no reading.
+  answer = JSON.stringify({ sensors: [], zones: [3131, 0] });
+  now += 20_000;
+  assert.deepEqual((await monitor()).temperatures, [{ name: 'System', celsius: 40, criticalCelsius: null }]);
+  answer = JSON.stringify({ sensors: [], zones: [] });
+  now += 20_000;
+  assert.deepEqual((await monitor()).temperatures, []);
+  // Finding nothing, PowerShell is asked again only after 2 minutes.
+  answer = LHM;
+  now += 60_000;
+  assert.deepEqual((await monitor()).temperatures, []);
+  assert.equal(calls.length, 3);
+  now += 61_000;
+  assert.equal((await monitor()).temperatures[0].celsius, 51.5);
+  assert.equal(calls.length, 4);
+
+  // PowerShell that fails, times out or prints something else reads as no sensors, not as an error.
+  for (const raw of [null, '', 'Get-CimInstance : Invalid namespace', '{"sensors":"x"}']) assert.deepEqual(parseWindowsSensors(raw), []);
+});
+
+test('Linux sensors win under WSL, and outside WSL PowerShell is never started', async (t) => {
+  for (const osrelease of ['6.18.58.1-microsoft-standard-WSL2', '6.8.0-45-generic']) {
+    let started = false;
+    const options = await fixture(t, {
+      'proc/sys/kernel/osrelease': osrelease,
+      'sys/class/hwmon/hwmon0/name': 'k10temp',
+      'sys/class/hwmon/hwmon0/temp1_input': '45000',
+    });
+    const result = await createWorkspaceMonitor({ ...options, run: async (file) => { started ||= file === POWERSHELL; return null; } })();
+    assert.deepEqual(result.temperatures.map((s) => [s.name, s.celsius]), [['CPU', 45]], osrelease);
+    assert.equal(started, false, osrelease);
+  }
+  let started = false;
+  const plain = await fixture(t, { 'proc/sys/kernel/osrelease': '6.8.0-45-generic' });
+  assert.deepEqual((await createWorkspaceMonitor({ ...plain, run: async (file) => { started ||= file === POWERSHELL; return null; } })()).temperatures, []);
+  assert.equal(started, false);
 });
 
 test('/api/workspace serves the trimmed history view with its totals and span', async (t) => {

@@ -438,7 +438,7 @@
   .workspace-note.warning { color: var(--warning-ink); }
 
   /* Workspace computer metrics */
-  .machine-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 18px 0; }
+  .machine-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 18px 0; }
   .machine-metric {
     min-width: 0;
     background: var(--muted-subtle);
@@ -1025,12 +1025,6 @@
   const checkLevel = (c) => (c.state === 'healthy' ? 'healthy' : c.state === 'unhealthy' ? 'critical' : 'warning');
   const serviceLevel = (s, checks) => (checks.some((c) => c.state === 'unhealthy') ? 'critical'
     : s.state === 'running' ? 'healthy' : ['failed', 'stopped'].includes(s.state) ? 'critical' : 'warning');
-  const batteryOf = (ws) => ws.power?.batteries?.[0];
-  function batteryLevel(ws) {
-    const battery = batteryOf(ws);
-    const onBattery = ws.power?.acOnline === false || battery?.status === 'Discharging';
-    return onBattery && battery?.percent != null ? (battery.percent <= 10 ? 'critical' : battery.percent <= 30 ? 'warning' : '') : '';
-  }
   const sensorOf = (ws) => (ws.temperatures || []).find((s) => s.name === 'CPU') || ws.temperatures?.[0];
   const tempLevel = (sensor) => (sensor?.criticalCelsius != null
     ? (sensor.celsius >= sensor.criticalCelsius ? 'critical' : sensor.celsius >= sensor.criticalCelsius - 10 ? 'warning' : '') : '');
@@ -1063,8 +1057,6 @@
     const memory = memoryLevelOf(ws);
     add(memory, MEMORY_LABELS[memory]);
     if (ws.internet) add(internetLevel(ws.internet), INTERNET_CONDITIONS[ws.internet.state] || INTERNET_CONDITIONS.unknown);
-    const battery = batteryOf(ws);
-    add(batteryLevel(ws), `Battery ${Math.round(battery?.percent)}% on battery power`);
     const sensor = sensorOf(ws);
     add(tempLevel(sensor), `${sensor?.name} at ${Math.round(sensor?.celsius)}°C`);
     for (const disk of ws.diagnostics?.disks || []) {
@@ -1137,7 +1129,7 @@
   // ---------- Workspace computer disclosure ----------
   // Any condition, or a reading that is old or failed, shows the detail. Only a condition not on screen before reopens it.
   const workspacePanel = collapsiblePanel({ storageKey: 'ai-quota-dashboard:workspace-details', hash: '#workspace', toggle: 'workspace-toggle', render: () => renderWorkspace() });
-  // Digits are dropped, so a reading that only moves (battery 25% → 24%) isn't a new condition. A change of level is.
+  // Digits are dropped, so a reading that only moves (CPU 95°C → 94°C) isn't a new condition. A change of level is.
   const conditionKey = (c) => `${c.level} ${c.text.replace(/\d+/g, '#')}`;
 
   function workspaceExpanded(conditions) {
@@ -1172,13 +1164,11 @@
     }
     const age = `up ${fmtDur(workspace.uptimeSec)} · checked ${ago(workspace.generatedAt)}`;
     $('workspace-meta').innerHTML = workspaceOpen ? esc(`${workspace.model} · ${age}`) : `${workspaceLead(conditions)} · ${esc(age)}`;
-    const battery = batteryOf(workspace);
-    const ac = workspace.power.acOnline;
-    const powerDetail = [ac === true ? 'Plugged in' : ac === false ? 'On battery' : 'Power source unknown', battery?.status].filter(Boolean).join(' · ');
     const sensor = sensorOf(workspace);
     const tempDetail = sensor
       ? [sensor.name, ...workspace.temperatures.filter((s) => s !== sensor).map((s) => `${s.name} ${Math.round(s.celsius)}°C`)].join(' · ')
-      : 'No readable temperature sensors';
+      // Under WSL the sensors are Windows': see "CPU temperature on WSL" in the README.
+      : workspace.wsl ? 'No Windows sensors · start LibreHardwareMonitor on Windows' : 'No readable temperature sensors';
     const memory = workspace.memory;
     const net = workspace.internet;
     const netLabels = { online: 'Online', limited: 'Limited', portal: 'Sign-in needed', offline: 'Offline', unknown: 'Unknown' };
@@ -1186,7 +1176,6 @@
     const networkName = net.networkName ? `${net.networkType === 'wifi' ? 'Wi-Fi' : 'Ethernet'}: ${net.networkName}` : '';
     const internetDetail = [networkName, net.signalPct != null ? `${net.signalPct}% signal` : '', netDetails[net.state] || netDetails.unknown].filter(Boolean).join(' · ');
     const metrics = [
-      machineMetric('Battery', battery?.percent != null ? `${Math.round(battery.percent)}%` : '—', battery ? powerDetail : 'No readable battery', batteryLevel(workspace), battery?.percent),
       machineMetric('Temperature', sensor ? `${Math.round(sensor.celsius)}°C` : '—', tempDetail, tempLevel(sensor)),
       machineMetric('Memory', memory ? `${Math.round(memory.usedPct)}%` : '—', memory ? `${gib(memory.usedBytes)} / ${gib(memory.totalBytes)} used${memory.swapUsedBytes != null ? ` · ${gib(memory.swapUsedBytes)} swap` : ''}` : 'Memory reading unavailable', memoryLevelOf(workspace), memory?.usedPct),
       machineMetric('Internet', netLabels[net.state] || 'Unknown', internetDetail, internetLevel(net)),

@@ -15,7 +15,7 @@ At the top, an **At a glance** strip answers three questions before you scroll. 
 
 - **Capacity**: one line per account with its tightest known window, its % left, the reset countdown and the same **⚠ Low** / **⛔ Nearly out** text as the cards. A stale account shows its reading age (◷), an account with no readable usage shows `—`, and a window past its reset says "Estimated". Accounts are never added up or compared with each other, because a percentage of one subscription isn't the same capacity as a percentage of another.
 - **Needs you**: how many items in the [Agent pipeline](#agent-pipeline)'s "Needs your attention" list are waiting on you, counted by kind (for example "2 blocked · 1 decision · 1 umbrella to merge"), with 🔥 when one is urgent. Otherwise it says "Nothing needs you".
-- **Workspace**: "All OK" when every [Workspace computer](#workspace-computer) reading is healthy. Otherwise it counts the critical (⛔) and warning (⚠) conditions and names the first two, such as "⛔ CLIProxyAPI check failed". The tile and the panels use the same level rules for services and their HTTP checks, memory, internet, battery, temperature, disks, the T7 backup and the auto-updater, so the two can't disagree.
+- **Workspace**: "All OK" when every [Workspace computer](#workspace-computer) reading is healthy. Otherwise it counts the critical (⛔) and warning (⚠) conditions and names the first two, such as "⛔ CLIProxyAPI check failed". The tile and the panels use the same level rules for services and their HTTP checks, memory, internet, temperature, disks, the T7 backup and the auto-updater, so the two can't disagree.
 
 The strip adds no requests. It's built from the quota, pipeline and computer readings the page already loads, and it redraws whenever one of them does. When a source can't be read, only its own tile says so: "⚠ Couldn't refresh" with the age of the last reading, or "Unavailable" when there's none yet.
 
@@ -78,12 +78,11 @@ Unlike the process panel below, this panel publishes GitHub issue and PR titles 
 
 On Linux, the **Workspace computer** panel reports the computer running the dashboard.
 
-While every reading is healthy, the panel collapses to one line in its header, such as "✓ All OK · up 3d 4h · checked 20s ago", and **Show details** opens the readings below and the Computer diagnostics. It opens by itself whenever a reading is a warning or critical (the same conditions the At a glance tile counts), and when the reading is old or couldn't be updated. Once you open or close it, it stays that way through refreshes. The browser remembers that choice when it can store it. A condition that wasn't on screen before still opens it, so a new problem is never hidden; a reading that only moves, such as the battery going from 25% to 24%, doesn't count as new. The glance tile's **Workspace** link opens it too. With the panel closed, its header counts the open conditions instead of "All OK", and a note under it says when the reading is old or failed.
+While every reading is healthy, the panel collapses to one line in its header, such as "✓ All OK · up 3d 4h · checked 20s ago", and **Show details** opens the readings below and the Computer diagnostics. It opens by itself whenever a reading is a warning or critical (the same conditions the At a glance tile counts), and when the reading is old or couldn't be updated. Once you open or close it, it stays that way through refreshes. The browser remembers that choice when it can store it. A condition that wasn't on screen before still opens it, so a new problem is never hidden; a reading that only moves, such as the CPU going from 95°C to 94°C, doesn't count as new. The glance tile's **Workspace** link opens it too. With the panel closed, its header counts the open conditions instead of "All OK", and a note under it says when the reading is old or failed.
 
 The readings are:
 
-- Battery state of charge, charging state, and AC power.
-- CPU temperature, plus GPU and SSD temperatures when their sensors are readable.
+- CPU temperature, plus GPU and SSD temperatures when their sensors are readable. Under WSL they come from Windows; see [CPU temperature on WSL](#cpu-temperature-on-wsl).
 - Memory usage (using Linux's available-memory reading), swap usage, and uptime.
 - The connected Wi-Fi network's name (SSID), or the wired connection's name, along with internet reachability and the HTTPS check's response time. Either Google's or Cloudflare's connectivity endpoint can confirm access; NetworkManager helps distinguish a disconnected link, limited connectivity, and a sign-in portal when both checks fail.
 - Whether **CLIProxyAPI**, **ngrok-proxy-llm**, **T3 Code**, **Tailscale**, and the **network watchdog** are running, with automatic restart counts and service uptime. HTTP checks separately verify T3's local page and Tailscale route, CLIProxyAPI's `/healthz`, the retry proxy's backend-aware `/health`, and its public ngrok route. They don't send LLM requests or refresh credentials.
@@ -140,7 +139,7 @@ The full history file (about 150 KB at the 1000-event cap) is rewritten only whe
 | `trimmed` | Whether the cap dropped events from the last seven days. |
 | `samples`, `startedAt`, `lastSuccessAt`, `persisted` | Latency samples, when monitoring started, the last backup success, and whether the last save worked. | It contains selected status readings only, not raw journal logs, peer addresses, tokens, or credentials. A save failure is shown in the events panel.
 
-Monitoring reads `/sys`, `/proc`, selected `systemctl show` properties, process memory, filesystem space, NetworkManager, and Tailscale status, and makes bounded HTTP(S) checks. It never controls services or changes power/network settings. The monitored units are listed in `workspace.mjs`, and health endpoints in `diagnostics.mjs`; unsupported operating systems still show quotas normally. No new packages or elevated privileges are needed.
+Monitoring reads `/sys`, `/proc` (under WSL, Windows' WMI sensors too), selected `systemctl show` properties, process memory, filesystem space, NetworkManager, and Tailscale status, and makes bounded HTTP(S) checks. It never controls services or changes power/network settings. The monitored units are listed in `workspace.mjs`, and health endpoints in `diagnostics.mjs`; unsupported operating systems still show quotas normally. No new packages or elevated privileges are needed.
 
 Run `npm test` for quota parsing (Claude and Codex usage windows, plans, credential discovery, last-good fallback, the Host allow-list), collectors, HTTP payload validation, missing mounts, backup failures, event persistence, network quality, UI rendering/escaping, and caching checks. It also starts the HTTP server on a random port with fake collectors and checks the Host allow-list, every route, `force` pass-through, `Cache-Control`, 404s and 500s. `test/deploy.test.mjs` runs `deploy/update.sh` against a temporary git origin and clone with a fake `systemctl`, and `deploy/install.sh` against a temporary home.
 
@@ -234,6 +233,17 @@ Setup, once:
 Open `https://<machine>.<tailnet>.ts.net:8443` from any device signed in to the same tailnet. WSL only runs while Windows is awake, and it stops an idle distro once nothing started from Windows is still running in it. Keep a WSL terminal, or an app that runs inside WSL, open, or start `wsl.exe -d Ubuntu -- sleep infinity` at Windows logon.
 
 The [auto-updater](#keeping-hp-laptop-up-to-date) is optional here. It refuses to run while the checkout has local changes.
+
+### CPU temperature on WSL
+
+WSL 2 has no hwmon sensors or thermal zones, and Windows reads a CPU's temperature only through a kernel driver. So when `/proc/sys/kernel/osrelease` says the kernel is Microsoft's and Linux has no sensors, the dashboard asks Windows. It runs `powershell.exe` from `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/` with a read-only WMI query:
+
+1. LibreHardwareMonitor's `root/LibreHardwareMonitor` namespace, which it publishes while it runs: the hottest CPU, GPU and SSD reading of each device, as on Linux.
+2. Otherwise, Windows' ACPI thermal zones (`Win32_PerfFormattedData_Counters_ThermalZoneInformation`), shown as "System". Many desktops have none.
+
+To get a reading, run [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) on Windows as administrator, which its driver needs. To keep it running, turn on **Options → Run On Windows Startup** and **Start Minimized**. An app built on LibreHardwareMonitor that publishes the same WMI namespace works too. The dashboard needs no setting for it.
+
+While nothing answers, the Temperature tile says "No Windows sensors · start LibreHardwareMonitor on Windows", and the dashboard asks again every 2 minutes, because each query starts PowerShell. Once a reading is found it is read with every refresh, every 30 seconds. LibreHardwareMonitor gives no critical temperature, so the tile shows the reading without warning levels.
 
 ## Keeping hp-laptop up to date
 

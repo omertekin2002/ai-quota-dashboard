@@ -122,7 +122,7 @@ test('dashboard renders diagnostics, escapes machine-supplied names, and retains
   const now = Date.now();
   const fixture = {
     generatedAt: now, supported: true, model: 'HP laptop', uptimeSec: 10000,
-    power: { acOnline: true, batteries: [{ percent: 100, status: 'Full' }] }, temperatures: [], memory: { usedPct: 50, usedBytes: 1024 ** 3, totalBytes: 2 * 1024 ** 3 },
+    temperatures: [], memory: { usedPct: 50, usedBytes: 1024 ** 3, totalBytes: 2 * 1024 ** 3 },
     internet: { state: 'online', latencyMs: 50, networkName: '<img src=x onerror=alert(1)>', networkType: 'wifi', signalPct: 54, linkRate: '1170 Mbit/s' },
     services: [{ name: 'CLIProxyAPI', unit: 'cli.service', state: 'running', automaticRestarts: 0, startedAt: now - 1000 }],
     diagnostics: { memoryLevel: 'healthy', pressure: { cpu: null, memory: { some: { avg10: 0 } }, io: null },
@@ -756,9 +756,25 @@ test('the version line escapes anything that is not a SHA and links only real SH
   assert.equal(html.match(/<a /g).length, 1); // only the real SHA, abc1234, is a link
 });
 
+test('the Workspace panel reads temperature, memory and internet, with no battery, and says what Windows sensors need on WSL', async () => {
+  const now = Date.now();
+  const workspace = { generatedAt: now, supported: true, model: 'Linux computer', uptimeSec: 100, temperatures: [], memory: null,
+    internet: { state: 'online', latencyMs: 5 }, services: [], autoUpdate: null };
+  const { element, run } = await loadDashboard({ workspace });
+  const labels = () => [...element('workspace-content').innerHTML.matchAll(/<div class="metric-label">([^<]*)</g)].map((m) => m[1]);
+  const temperature = () => element('workspace-content').innerHTML.match(/Temperature<\/div>\s*<div class="metric-value[^"]*">([^<]*)<\/div>\s*<div class="metric-detail">([^<]*)</).slice(1);
+  run('renderWorkspace();');
+  assert.deepEqual(labels(), ['Temperature', 'Memory', 'Internet']);
+  assert.deepEqual(temperature(), ['—', 'No readable temperature sensors']);
+  run('workspace.wsl = true; renderWorkspace();');
+  assert.deepEqual(temperature(), ['—', 'No Windows sensors · start LibreHardwareMonitor on Windows']);
+  run('workspace.temperatures = [{ name: "CPU", celsius: 51.5, criticalCelsius: null }, { name: "GPU", celsius: 40, criticalCelsius: null }]; renderWorkspace();');
+  assert.deepEqual(temperature(), ['52°C', 'CPU · GPU 40°C']);
+});
+
 test('the Workspace panel shows the auto-update row in every state, with text warnings for failures and a stopped timer', async () => {
   const now = Date.now();
-  const workspace = { generatedAt: now, supported: true, model: 'HP laptop', uptimeSec: 100, power: { acOnline: true, batteries: [] }, temperatures: [], memory: null,
+  const workspace = { generatedAt: now, supported: true, model: 'HP laptop', uptimeSec: 100, temperatures: [], memory: null,
     internet: { state: 'online', latencyMs: 5 }, services: [],
     autoUpdate: { state: 'ok', timerActive: true, lastRunAt: now - 60_000, lastExitStatus: 0, nextRunAt: now + 600_000 } };
   const { context, element, run } = await loadDashboard({ workspace });
@@ -1032,7 +1048,7 @@ test('a live window past its reset reloads after 20 s, but not again while loads
 test('the Incidents card shows active, recovered and one-off episodes in text, escapes titles, and has an empty state', async () => {
   const now = Date.UTC(2026, 10, 17, 12, 0), MIN = 60_000;
   const fixture = {
-    generatedAt: now, supported: true, model: 'HP laptop', uptimeSec: 10000, power: { acOnline: true, batteries: [] }, temperatures: [],
+    generatedAt: now, supported: true, model: 'HP laptop', uptimeSec: 10000, temperatures: [],
     memory: { usedPct: 50, usedBytes: 1024 ** 3, totalBytes: 2 * 1024 ** 3 }, internet: { state: 'online', latencyMs: 50 }, services: [],
     diagnostics: { memoryLevel: 'healthy', pressure: { cpu: null, memory: null, io: null }, topProcesses: [], disks: [],
       backup: { state: 'success', lastSuccessAt: now - MIN, scheduleActive: true }, tailscale: { state: 'running', connections: [] }, healthChecks: [] },
@@ -1072,7 +1088,7 @@ test('Recent events says how far back the history goes, and Incidents counts eve
   const now = Date.UTC(2026, 10, 20, 0, 0), MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
   const episodes = Array.from({ length: 20 }, (_, i) => ({ key: 'link', title: `Link drop ${i}`, level: 'warning', startedAt: now - i * MIN, endedAt: now - i * MIN, state: 'once', eventCount: 1, caveats: [] }));
   const fixture = {
-    generatedAt: now, supported: true, model: 'HP laptop', uptimeSec: 10000, power: { acOnline: true, batteries: [] }, temperatures: [],
+    generatedAt: now, supported: true, model: 'HP laptop', uptimeSec: 10000, temperatures: [],
     memory: { usedPct: 50, usedBytes: 1024 ** 3, totalBytes: 2 * 1024 ** 3 }, internet: { state: 'online', latencyMs: 50 }, services: [],
     diagnostics: { memoryLevel: 'healthy', pressure: { cpu: null, memory: null, io: null }, topProcesses: [], disks: [],
       backup: { state: 'success', lastSuccessAt: now - MIN, scheduleActive: true }, tailscale: { state: 'running', connections: [] }, healthChecks: [] },
@@ -1113,7 +1129,7 @@ test('an incident opens to its recorded events by click, Enter or Space, closes 
     { timestamp: now - 60 * MIN, level: 'critical', title: 'Memory pressure elevated or available RAM low' },
   ];
   const fixture = {
-    generatedAt: now, supported: true, model: 'HP laptop', uptimeSec: 10000, power: { acOnline: true, batteries: [] }, temperatures: [],
+    generatedAt: now, supported: true, model: 'HP laptop', uptimeSec: 10000, temperatures: [],
     memory: { usedPct: 50, usedBytes: 1024 ** 3, totalBytes: 2 * 1024 ** 3 }, internet: { state: 'online', latencyMs: 50 }, services: [],
     diagnostics: { memoryLevel: 'healthy', pressure: { cpu: null, memory: null, io: null }, topProcesses: [], disks: [],
       backup: { state: 'success', lastSuccessAt: now - MIN, scheduleActive: true }, tailscale: { state: 'running', connections: [] }, healthChecks: [] },
@@ -1206,7 +1222,7 @@ test('an incident opens to its recorded events by click, Enter or Space, closes 
 // Healthy readings for every source; each scenario below changes one thing.
 const healthyWorkspace = () => ({
   generatedAt: NOW, supported: true, model: 'HP laptop', uptimeSec: 10_000,
-  power: { acOnline: true, batteries: [{ percent: 100, status: 'Full' }] }, temperatures: [{ name: 'CPU', celsius: 50, criticalCelsius: 100 }],
+  temperatures: [{ name: 'CPU', celsius: 50, criticalCelsius: 100 }],
   memory: { usedPct: 50, usedBytes: 1024 ** 3, totalBytes: 2 * 1024 ** 3 }, internet: { state: 'online', latencyMs: 40 },
   services: [{ name: 'CLIProxyAPI', unit: 'cli.service', state: 'running', automaticRestarts: 0 }, { name: 'T3 Code', unit: 't3code.service', state: 'running', automaticRestarts: 0 }],
   diagnostics: { memoryLevel: 'healthy', pressure: { cpu: null, memory: null, io: null }, topProcesses: [],
@@ -1364,9 +1380,8 @@ test('At a glance: workspace conditions come from the same rules as the panels�
     ['workspace.diagnostics.memoryLevel = "warning"', 'warning', 'Memory needs attention', 'metric-value warning'],
     ['workspace.internet.state = "offline"', 'critical', 'Internet offline', 'metric-value critical'],
     ['workspace.internet.state = "portal"', 'warning', 'Network sign-in needed', 'metric-value warning'],
-    ['workspace.power = { acOnline: false, batteries: [{ percent: 25, status: "Discharging" }] }', 'warning', 'Battery 25% on battery power', 'metric-value warning'],
-    ['workspace.power = { acOnline: false, batteries: [{ percent: 8, status: "Discharging" }] }', 'critical', 'Battery 8% on battery power', 'metric-value critical'],
     ['workspace.temperatures[0].celsius = 95', 'warning', 'CPU at 95°C', 'metric-value warning'],
+    ['workspace.temperatures[0].celsius = 100', 'critical', 'CPU at 100°C', 'metric-value critical'],
     ['workspace.diagnostics.disks[0].mounted = false', 'critical', 'T7 drive not mounted', 'diagnostic-status critical'],
     ['workspace.diagnostics.disks[0].usedPct = 92', 'warning', 'T7 drive 92% full', 'diagnostic-status warning'],
     ['workspace.diagnostics.backup.lastSuccessAt = Date.now() - 40 * 3600_000', 'warning', 'No successful T7 backup in 36h', 'diagnostic-status warning'],
@@ -1559,22 +1574,22 @@ test('the owner’s choice survives refreshes and the clock tick, but a new cond
 
   // A condition appears: it opens, even though the owner closed it.
   workspace = healthyWorkspace();
-  workspace.power = { acOnline: false, batteries: [{ percent: 25, status: 'Discharging' }] };
+  workspace.temperatures[0].celsius = 95;
   await page.run('loadWorkspace()');
   assert.deepEqual(disclosure(page), OPEN);
   // The owner closes it again with the condition on screen; the same condition doesn't reopen it,
   // even as its reading moves, and the summary names the count instead of All OK.
   toggleWorkspace(page);
   workspace = structuredClone(workspace);
-  workspace.power.batteries[0].percent = 24;
+  workspace.temperatures[0].celsius = 94;
   await page.run('loadWorkspace()');
   page.tick();
   assert.deepEqual(disclosure(page), CLOSED);
   assert.equal(metaText(page), '⚠ 1 warning · up 2h 46m · checked just now');
   assert.ok(page.element('workspace-meta').innerHTML.includes('<span class="warning">⚠ 1 warning</span>'));
-  // Getting worse is new: the battery falls to critical.
+  // Getting worse is new: the CPU reaches its critical temperature.
   workspace = structuredClone(workspace);
-  workspace.power.batteries[0].percent = 8;
+  workspace.temperatures[0].celsius = 100;
   await page.run('loadWorkspace()');
   assert.deepEqual(disclosure(page), OPEN);
   // Once all is well again, the panel goes back to its compact default.

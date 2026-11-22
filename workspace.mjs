@@ -43,51 +43,93 @@ export async function command(file, args, { timeout = 4000, maxBuffer = 64 * 102
   }
 }
 
-async function powerStatus(sysRoot) {
-  const base = path.join(sysRoot, 'class/power_supply');
-  const supplies = await Promise.all((await entries(base)).map(async (name) => {
-    const dir = path.join(base, name);
-    const [type, capacity, status, online, present] = await Promise.all(
-      ['type', 'capacity', 'status', 'online', 'present'].map((file) => text(path.join(dir, file))),
-    );
-    return { name, type, percent: number(capacity), status, online: number(online), present: number(present) };
-  }));
-  const adapters = supplies.filter((s) => s.type !== 'Battery' && s.online != null);
-  return {
-    acOnline: adapters.length ? adapters.some((s) => s.online === 1) : null,
-    batteries: supplies.filter((s) => s.type === 'Battery' && s.present !== 0).map((s) => ({
-      name: s.name,
-      percent: s.percent != null && s.percent >= 0 && s.percent <= 100 ? s.percent : null,
-      status: s.status || 'Unknown',
-    })),
-  };
-}
+const SENSOR_ORDER = ['CPU', 'GPU', 'SSD'];
+const byKind = (a, b) => SENSOR_ORDER.indexOf(a.name) - SENSOR_ORDER.indexOf(b.name);
+const plausible = (celsius) => celsius != null && Number.isFinite(celsius) && celsius >= -40 && celsius <= 150;
+// One reading per device: the hottest core / SSD sensor.
+const hottest = (readings) => readings.filter(Boolean).sort((a, b) => b.celsius - a.celsius)[0] || null;
 
-async function temperatures(sysRoot) {
+async function linuxTemperatures(sysRoot) {
   const base = path.join(sysRoot, 'class/hwmon');
   const names = { k10temp: 'CPU', coretemp: 'CPU', zenpower: 'CPU', amdgpu: 'GPU', nouveau: 'GPU', i915: 'GPU', nvme: 'SSD' };
   const sensors = (await Promise.all((await entries(base)).map(async (device) => {
     const dir = path.join(base, device);
     const name = names[await text(path.join(dir, 'name'))];
     if (!name) return null;
-    const readings = await Promise.all((await entries(dir)).filter((f) => /^temp\d+_input$/.test(f)).map(async (file) => {
+    return hottest(await Promise.all((await entries(dir)).filter((f) => /^temp\d+_input$/.test(f)).map(async (file) => {
       const [input, critical] = await Promise.all([
         text(path.join(dir, file)), text(path.join(dir, file.replace('_input', '_crit'))),
       ]);
       const value = number(input), crit = number(critical);
-      if (value == null || value < -40_000 || value > 150_000) return null;
+      if (value == null || !plausible(value / 1000)) return null;
       return { name, celsius: value / 1000, criticalCelsius: crit != null && crit > 0 ? crit / 1000 : null };
-    }));
-    // One reading per device: the hottest core / SSD sensor.
-    return readings.filter(Boolean).sort((a, b) => b.celsius - a.celsius)[0] || null;
+    })));
   }))).filter(Boolean);
-  if (sensors.length) return sensors.sort((a, b) => ['CPU', 'GPU', 'SSD'].indexOf(a.name) - ['CPU', 'GPU', 'SSD'].indexOf(b.name));
+  if (sensors.length) return sensors.sort(byKind);
   const thermal = path.join(sysRoot, 'class/thermal');
   return (await Promise.all((await entries(thermal)).filter((f) => /^thermal_zone\d+$/.test(f)).map(async (zone) => {
     const value = number(await text(path.join(thermal, zone, 'temp')));
-    return value != null && value >= -40_000 && value <= 150_000
-      ? { name: 'System', celsius: value / 1000, criticalCelsius: null } : null;
+    return value != null && plausible(value / 1000) ? { name: 'System', celsius: value / 1000, criticalCelsius: null } : null;
   }))).filter(Boolean);
+}
+
+// Under WSL there is no hwmon or thermal zone: the sensors belong to Windows, and Windows reads a CPU's only through a
+// kernel driver. LibreHardwareMonitor, or an app built on it, publishes what it reads in WMI while it runs. Windows'
+// own ACPI thermal zones need no driver, but many desktops have none.
+export const POWERSHELL = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe';
+const WINDOWS_SENSORS = `
+$ErrorActionPreference = 'SilentlyContinue'
+$ns = 'root/LibreHardwareMonitor'
+$types = @{}
+Get-CimInstance -Namespace $ns -ClassName Hardware | ForEach-Object { $types[[string]$_.Identifier] = [string]$_.HardwareType }
+$sensors = @(Get-CimInstance -Namespace $ns -ClassName Sensor -Filter "SensorType='Temperature'" | ForEach-Object {
+  $v = $_.Value
+  @{ hardware = [string]$_.Parent; type = $types[[string]$_.Parent]; value = $(if ($null -ne $v -and -not [double]::IsNaN($v)) { [double]$v } else { $null }) }
+})
+$zones = @(Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation | ForEach-Object { [double]$_.HighPrecisionTemperature })
+ConvertTo-Json -Compress -Depth 4 -InputObject @{ sensors = $sensors; zones = $zones }
+`;
+// -EncodedCommand (UTF-16LE base64), so no quoting has to survive the trip through WSL interop.
+const WINDOWS_SENSORS_ARGS = ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(WINDOWS_SENSORS, 'utf16le').toString('base64')];
+
+function windowsKind(type, hardware) {
+  if (type === 'Cpu' || /^\/(amd|intel)cpu\//.test(hardware)) return 'CPU';
+  if (/^Gpu/.test(type || '') || /^\/(gpu-|nvidiagpu|atigpu)/.test(hardware)) return 'GPU';
+  if (type === 'Storage' || /^\/(nvme|hdd|ssd)\//.test(hardware)) return 'SSD';
+  return null;
+}
+
+// LibreHardwareMonitor's readings, hottest per device as on Linux; else the ACPI zones, in tenths of a kelvin.
+export function parseWindowsSensors(raw) {
+  let data;
+  try { data = JSON.parse(String(raw ?? '').replace(/^\uFEFF/, '')); } catch { return []; }
+  const devices = new Map();
+  for (const s of Array.isArray(data?.sensors) ? data.sensors : []) {
+    const hardware = String(s?.hardware ?? ''), name = windowsKind(s?.type, hardware), celsius = number(s?.value);
+    if (!name || !plausible(celsius)) continue;
+    devices.set(hardware, hottest([devices.get(hardware), { name, celsius: Math.round(celsius * 10) / 10, criticalCelsius: null }]));
+  }
+  if (devices.size) return [...devices.values()].sort(byKind);
+  return (Array.isArray(data?.zones) ? data.zones : []).map((tenthsKelvin) => {
+    const celsius = Math.round(number(tenthsKelvin) - 2731.5) / 10;
+    return number(tenthsKelvin) && plausible(celsius) ? { name: 'System', celsius, criticalCelsius: null } : null;
+  }).filter(Boolean);
+}
+
+// Starting PowerShell costs Windows a second or so of CPU. While it finds nothing (LibreHardwareMonitor isn't running),
+// it is asked again only every 2 minutes, and the empty answer stands in between.
+function createWindowsSensors({ run, now }) {
+  let empty = null;
+  return async () => {
+    if (empty != null && now() - empty < 120_000) return [];
+    const sensors = parseWindowsSensors(await run(POWERSHELL, WINDOWS_SENSORS_ARGS, { timeout: 10_000 }));
+    empty = sensors.length ? null : now();
+    return sensors;
+  };
+}
+
+async function isWsl(procRoot) {
+  return /microsoft/i.test((await text(path.join(procRoot, 'sys/kernel/osrelease'))) || '');
 }
 
 async function memoryStatus(procRoot) {
@@ -256,21 +298,28 @@ export function createWorkspaceMonitor({
   const monitored = monitoredServices(services);
   const diagnostics = createDiagnostics({ procRoot, run, fetchImpl, now, units: monitored.map((s) => s.unit), t7Backup });
   const recordHistory = createWorkspaceHistory({ file: historyFile });
+  const windowsSensors = createWindowsSensors({ run, now });
   const agentWorkflow = agentPipeline ? createAgentWorkflowMonitor({ procRoot, run, now, workflowHome, repoRoot, t3Worktrees }) : async () => null;
   return async function getStatus(force = false) {
     // Independent from the provider quota cache; coalesce concurrent requests.
     if (cache && now() - cache.generatedAt < (force ? 5000 : 15_000)) return cache;
     inflight ??= (async () => {
       if (platform !== 'linux') return { generatedAt: now(), supported: false };
-      const [power, sensors, memory, internet, services, autoUpdate, model, uptime, diagnostic, workflow] = await Promise.all([
-        powerStatus(sysRoot), temperatures(sysRoot), memoryStatus(procRoot), internetStatus(run, probe, sysRoot),
+      const wsl = await isWsl(procRoot);
+      const temperatures = async () => {
+        const linux = await linuxTemperatures(sysRoot);
+        return linux.length || !wsl ? linux : windowsSensors();
+      };
+      const [sensors, memory, internet, services, autoUpdate, model, uptime, diagnostic, workflow] = await Promise.all([
+        temperatures(), memoryStatus(procRoot), internetStatus(run, probe, sysRoot),
         serviceStatus(run, monitored), autoUpdateStatus(run, classified), text(path.join(sysRoot, 'class/dmi/id/product_name')), text(path.join(procRoot, 'uptime')), diagnostics(), agentWorkflow(),
       ]);
       if (workflow) diagnostic.agentWorkflow = workflow;
       const snapshot = {
         generatedAt: now(), supported: true, model: model || 'Linux computer',
         uptimeSec: number(uptime?.split(/\s+/)[0]) ?? os.uptime(),
-        power, temperatures: sensors, memory, internet, services, autoUpdate, diagnostics: diagnostic,
+        // On WSL, sensors come from Windows; the page says what would make them readable.
+        wsl, temperatures: sensors, memory, internet, services, autoUpdate, diagnostics: diagnostic,
       };
       // The history keeps when GitHub became unreachable and when a run last succeeded, across restarts.
       const { autoUpdate: updateHistory, ...history } = await recordHistory(snapshot);
