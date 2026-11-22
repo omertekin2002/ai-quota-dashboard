@@ -7,9 +7,10 @@ import { fileURLToPath } from 'node:url';
 import { createDiagnostics, unitProperties, systemdTime } from './diagnostics.mjs';
 import { createWorkspaceHistory, historyForApi, memoryLevel } from './workspace-history.mjs';
 import { createAgentWorkflowMonitor } from './agent-workflow.mjs';
+import { readFeatures } from './features.mjs';
 
 const exec = promisify(execFile);
-const SERVICES = [
+export const SERVICES = [
   { name: 'CLIProxyAPI', unit: 'sh.brew.cliproxyapi.service', scope: 'user' },
   { name: 'ngrok-proxy-llm', unit: 'ngrok-proxy-llm.service', scope: 'user' },
   { name: 'T3 Code', unit: 't3code.service', scope: 'user' },
@@ -163,16 +164,23 @@ async function internetStatus(run, probe, sysRoot) {
   return { state, latencyMs: https.latencyMs, connectivity: connectivity || 'unknown', ...connection, disconnections };
 }
 
-async function serviceStatus(run) {
+// The SERVICES entries `names` picks, by name or unit, case ignored. Null picks all of them.
+export function monitoredServices(names) {
+  return names ? SERVICES.filter((s) => names.includes(s.name.toLowerCase()) || names.includes(s.unit.toLowerCase())) : SERVICES;
+}
+
+async function serviceStatus(run, monitored) {
   const groups = await Promise.all(['user', 'system'].map(async (scope) => {
+    // Without a unit, `systemctl show` would describe the service manager itself.
+    if (!monitored.some((s) => s.scope === scope)) return [];
     const args = [
       ...(scope === 'user' ? ['--user'] : []), 'show',
-      ...SERVICES.filter((s) => s.scope === scope).map((s) => s.unit),
+      ...monitored.filter((s) => s.scope === scope).map((s) => s.unit),
       '--property=Id,LoadState,ActiveState,SubState,NRestarts,ActiveEnterTimestamp', '--no-pager',
     ];
     const raw = await run('systemctl', args);
     const units = unitProperties(raw);
-    return SERVICES.filter((s) => s.scope === scope).map((service) => {
+    return monitored.filter((s) => s.scope === scope).map((service) => {
       const u = units.get(service.unit);
       const state = !u ? 'unknown' : u.LoadState === 'not-found' ? 'not-found'
         : u.ActiveState === 'failed' ? 'failed'
@@ -185,7 +193,7 @@ async function serviceStatus(run) {
     });
   }));
   const services = groups.flat();
-  return SERVICES.map((s) => services.find((v) => v.unit === s.unit));
+  return monitored.map((s) => services.find((v) => v.unit === s.unit));
 }
 
 // update.sh's own refusal when `git fetch` can't reach GitHub (DNS, network, a timeout). Any other refusal (local
@@ -240,12 +248,15 @@ async function autoUpdateStatus(run, classified) {
 export function createWorkspaceMonitor({
   sysRoot = '/sys', procRoot = '/proc', run = command, probe = probeInternet,
   now = Date.now, platform = process.platform, fetchImpl = fetch, historyFile = null, workflowHome, repoRoot, t3Worktrees,
+  // See features.mjs: which services to monitor (null: all), and whether the agent pipeline and the T7 drive exist here.
+  services = null, agentPipeline = true, t7Backup = true,
 } = {}) {
   let cache = null, inflight = null;
   const classified = { finishedAt: null, unreachable: false };
-  const diagnostics = createDiagnostics({ procRoot, run, fetchImpl, now });
+  const monitored = monitoredServices(services);
+  const diagnostics = createDiagnostics({ procRoot, run, fetchImpl, now, units: monitored.map((s) => s.unit), t7Backup });
   const recordHistory = createWorkspaceHistory({ file: historyFile });
-  const agentWorkflow = createAgentWorkflowMonitor({ procRoot, run, now, workflowHome, repoRoot, t3Worktrees });
+  const agentWorkflow = agentPipeline ? createAgentWorkflowMonitor({ procRoot, run, now, workflowHome, repoRoot, t3Worktrees }) : async () => null;
   return async function getStatus(force = false) {
     // Independent from the provider quota cache; coalesce concurrent requests.
     if (cache && now() - cache.generatedAt < (force ? 5000 : 15_000)) return cache;
@@ -253,9 +264,9 @@ export function createWorkspaceMonitor({
       if (platform !== 'linux') return { generatedAt: now(), supported: false };
       const [power, sensors, memory, internet, services, autoUpdate, model, uptime, diagnostic, workflow] = await Promise.all([
         powerStatus(sysRoot), temperatures(sysRoot), memoryStatus(procRoot), internetStatus(run, probe, sysRoot),
-        serviceStatus(run), autoUpdateStatus(run, classified), text(path.join(sysRoot, 'class/dmi/id/product_name')), text(path.join(procRoot, 'uptime')), diagnostics(), agentWorkflow(),
+        serviceStatus(run, monitored), autoUpdateStatus(run, classified), text(path.join(sysRoot, 'class/dmi/id/product_name')), text(path.join(procRoot, 'uptime')), diagnostics(), agentWorkflow(),
       ]);
-      diagnostic.agentWorkflow = workflow;
+      if (workflow) diagnostic.agentWorkflow = workflow;
       const snapshot = {
         generatedAt: now(), supported: true, model: model || 'Linux computer',
         uptimeSec: number(uptime?.split(/\s+/)[0]) ?? os.uptime(),
@@ -265,7 +276,7 @@ export function createWorkspaceMonitor({
       const { autoUpdate: updateHistory, ...history } = await recordHistory(snapshot);
       if (autoUpdate && updateHistory) Object.assign(autoUpdate, updateHistory);
       snapshot.history = historyForApi(history);
-      snapshot.diagnostics.backup.lastSuccessAt = snapshot.history.lastSuccessAt;
+      if (snapshot.diagnostics.backup) snapshot.diagnostics.backup.lastSuccessAt = snapshot.history.lastSuccessAt;
       snapshot.diagnostics.memoryLevel = memoryLevel(snapshot);
       return snapshot;
     })().then((value) => (cache = value)).finally(() => (inflight = null));
@@ -274,7 +285,8 @@ export function createWorkspaceMonitor({
 }
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-export const getWorkspaceStatus = createWorkspaceMonitor({ historyFile: path.join(HERE, '.cache', 'workspace-history.json') });
+const { agentPipeline, t7Backup, services } = readFeatures();
+export const getWorkspaceStatus = createWorkspaceMonitor({ historyFile: path.join(HERE, '.cache', 'workspace-history.json'), agentPipeline, t7Backup, services });
 
 export function startWorkspaceMonitoring() {
   const update = () => getWorkspaceStatus(true).catch(() => {});

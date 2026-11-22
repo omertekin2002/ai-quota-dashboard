@@ -51,14 +51,14 @@ test('an agentctl failure is an error, not a reading', async () => {
   await assert.rejects(s.set({ maxPlansPerDay: 6 }), /agentctl set maxPlansPerDay failed/);
 });
 
-async function start(t) {
+async function start(t, overrides = {}) {
   const calls = [];
   const logged = [];
   const none = async () => ({});
   const server = createDashboardServer({
     getQuotas: none, getWorkspaceStatus: none, getPipelineOverview: none,
     settings: createPipelineSettings({ run: fakeRun(calls) }),
-    allowedHosts: parseAllowedHosts('dash.example.ts.net'), log: (...a) => logged.push(a),
+    allowedHosts: parseAllowedHosts('dash.example.ts.net'), log: (...a) => logged.push(a), ...overrides,
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
@@ -113,5 +113,12 @@ test('writes from other sites, forms, other hosts or with bad bodies are refused
   }
   assert.equal((await request('PUT', { headers: ok, body })).status, 405);
   assert.equal((await request('DELETE')).status, 405);
+  assert.deepEqual(calls, []);
+});
+
+test('with the agent pipeline off (AGENT_PIPELINE=off) the settings route is gone and agentctl never runs', async (t) => {
+  const { request, calls, ok } = await start(t, { agentPipeline: false });
+  assert.equal((await request('GET')).status, 404);
+  assert.equal((await request('POST', { headers: ok, body: JSON.stringify({ maxPlansPerDay: 4 }) })).status, 404);
   assert.deepEqual(calls, []);
 });

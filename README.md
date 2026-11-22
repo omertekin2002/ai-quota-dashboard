@@ -185,6 +185,56 @@ The dashboard is tailnet-only: by the owner's decision ([#7](https://github.com/
 tailscale serve --bg --https=8443 http://127.0.0.1:7417
 ```
 
+## Running on WSL
+
+The dashboard runs the same way under WSL 2 (Ubuntu with systemd enabled). A WSL machine usually has no agent pipeline, no T7 drive and none of hp-laptop's services, so three settings switch those parts off. Otherwise they'd show up as missing or failed:
+
+| Env var | Effect |
+|---|---|
+| `AGENT_PIPELINE=off` | No Agent pipeline panel, Needs you tile, Plans per day or Agentctl & build-workflow card. `agentctl` never runs, `/api/pipeline` answers `{"disabled":true}` and `/api/pipeline/settings` is a 404. |
+| `T7_BACKUP=off` | No T7 drive or T7 backup row in Storage & backup. |
+| `WORKSPACE_SERVICES=Tailscale` | Monitor only these services, by name or unit, comma-separated (`none` for none). Unset means all five. A service's HTTP checks run only while it's monitored. |
+
+`off`, `0`, `false` and `no` all switch a part off. Unset, every part stays on, which is how hp-laptop runs it.
+
+Setup, once:
+
+1. Install Tailscale from its apt repo (`curl -fsSL https://tailscale.com/install.sh | sh`), then `sudo tailscale set --operator=$USER` so `tailscale serve` works without sudo, and `tailscale up --accept-dns=false`. `--accept-dns=false` leaves WSL's own DNS alone. Serving doesn't need MagicDNS inside WSL.
+2. Publish the dashboard to the tailnet only, as above: `tailscale serve --bg --https=8443 http://127.0.0.1:7417`. The first time, Tailscale may print a link to turn on HTTPS certificates for the tailnet.
+3. Put the settings in `~/.config/ai-quota-dashboard/env`:
+
+   ```sh
+   PORT=7417
+   ALLOWED_HOSTS=<machine>.<tailnet>.ts.net
+   AGENT_PIPELINE=off
+   T7_BACKUP=off
+   WORKSPACE_SERVICES=Tailscale
+   # Only if you signed in to Codex on Windows rather than inside WSL:
+   CODEX_HOME=/mnt/c/Users/<you>/.codex
+   ```
+
+   The dashboard only reads `auth.json` there. The Windows Codex app keeps its token fresh.
+
+4. Run it as a user unit, `~/.config/systemd/user/ai-quota-dashboard.service`, with `systemctl --user enable --now ai-quota-dashboard`. Use the absolute path of `node`, as `which node` prints it; with nvm, update the path after switching Node versions:
+
+   ```ini
+   [Service]
+   WorkingDirectory=%h/ai-quota-dashboard
+   EnvironmentFile=%h/.config/ai-quota-dashboard/env
+   ExecStart=/home/<you>/.nvm/versions/node/<version>/bin/node server.mjs
+   Restart=on-failure
+   RestartSec=5
+
+   [Install]
+   WantedBy=default.target
+   ```
+
+5. `sudo loginctl enable-linger $USER`, so the unit starts when WSL boots, before anyone opens a shell.
+
+Open `https://<machine>.<tailnet>.ts.net:8443` from any device signed in to the same tailnet. WSL only runs while Windows is awake, and it stops an idle distro once nothing started from Windows is still running in it. Keep a WSL terminal, or an app that runs inside WSL, open, or start `wsl.exe -d Ubuntu -- sleep infinity` at Windows logon.
+
+The [auto-updater](#keeping-hp-laptop-up-to-date) is optional here. It refuses to run while the checkout has local changes.
+
 ## Keeping hp-laptop up to date
 
 On hp-laptop, the dashboard runs from `~/ai-quota-dashboard` as the `ai-quota-dashboard.service` user unit. A user timer keeps it on the latest `main` (owner's decision [#17](https://github.com/omertekin2002/ai-quota-dashboard/issues/17)). Every 15 minutes, `ai-quota-dashboard-update.timer` runs `deploy/update.sh`, which:
@@ -230,3 +280,6 @@ systemctl --user disable --now ai-quota-dashboard-update.timer  # pause it
 | `ANTIGRAVITY_OAUTH_CLIENT_ID`, `ANTIGRAVITY_OAUTH_CLIENT_SECRET` | (empty) — the OAuth client for `antigravity-oauth-token` logins, which don't include it |
 | `ALLOWED_HOSTS` | (empty) — comma-separated extra hostnames to accept, e.g. your Tailscale MagicDNS name |
 | `AGENTCTL` | `~/.local/bin/agentctl` — the build-workflow CLI the pipeline panel runs |
+| `AGENT_PIPELINE` | on — `off` drops the Agent pipeline and never runs agentctl (see [Running on WSL](#running-on-wsl)) |
+| `T7_BACKUP` | on — `off` drops the T7 drive and its backup |
+| `WORKSPACE_SERVICES` | all — comma-separated services to monitor, by name or unit, or `none` |

@@ -772,6 +772,8 @@
 
   /* At a glance KPI strip */
   .overview { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr) minmax(0, 2fr); gap: 16px; margin-bottom: 24px; }
+  /* Without the agent pipeline (AGENT_PIPELINE=off) the Needs you tile is hidden, leaving two. */
+  .overview:has(> #glance-attention-tile[hidden]) { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
   .glance {
     min-width: 0;
     background: var(--card);
@@ -802,7 +804,7 @@
   .glance .warning { color: var(--warning-ink); }
   .glance .critical { color: var(--critical-ink); }
   @media (max-width: 700px) {
-    .overview { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+    .overview, .overview:has(> #glance-attention-tile[hidden]) { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   }
 
   /* Legend & Empty state */
@@ -860,7 +862,7 @@
   </div>
   <section class="overview" id="overview" aria-label="At a glance">
     <div class="glance"><h2><a href="#content">Capacity</a></h2><div id="glance-capacity"><p class="glance-note">Loading…</p></div></div>
-    <div class="glance"><h2><a href="#pipeline">Needs you</a></h2><div id="glance-attention"><p class="glance-note">Loading…</p></div></div>
+    <div class="glance" id="glance-attention-tile"><h2><a href="#pipeline">Needs you</a></h2><div id="glance-attention"><p class="glance-note">Loading…</p></div></div>
     <div class="glance"><h2><a href="#workspace">Workspace</a></h2><div id="glance-workspace"><p class="glance-note">Checking…</p></div></div>
   </section>
   <div id="banner"></div>
@@ -1417,6 +1419,9 @@
 
   // ---------- agent pipeline overview (/api/pipeline, from `agentctl overview --json`) ----------
   let pipeline = null;
+  // A server started with AGENT_PIPELINE=off answers { disabled: true }: the panel, its Needs you tile and
+  // Plans per day go away, and the page stops asking for them.
+  let pipelineDisabled = false;
   let pipelineLoading = false;
   let pipelineError = false;
   const pipelineOpen = new Map(); // repo slug → expanded, as the user left it
@@ -1580,6 +1585,11 @@
   }
 
   function renderPipeline() {
+    if (pipelineDisabled) {
+      $('pipeline').hidden = true;
+      $('glance-attention-tile').hidden = true;
+      return;
+    }
     renderAttentionGlance();
     const p = pipeline, o = p?.overview;
     if (!p || !o) {
@@ -1628,13 +1638,14 @@
   }
 
   async function loadPipeline(force = false) {
-    if (pipelineLoading) return;
+    if (pipelineLoading || pipelineDisabled) return;
     pipelineLoading = true;
     try {
       const res = await fetch(`/api/pipeline${force ? '?force' : ''}`, { cache: 'no-store', signal: timeoutSignal(100_000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       pipeline = await res.json();
       pipelineError = false;
+      pipelineDisabled = pipeline?.disabled === true;
     } catch {
       pipelineError = true;
     } finally {
@@ -1721,6 +1732,7 @@
     }
   }
   async function loadPipelineSettings() {
+    if (pipelineDisabled) return;
     try {
       const res = await fetch('/api/pipeline/settings', { cache: 'no-store', signal: timeoutSignal(30_000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);

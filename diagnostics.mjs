@@ -57,10 +57,11 @@ export function parseMounts(raw) {
   });
 }
 
-async function storage(procRoot, run) {
+async function storage(procRoot, run, t7Backup) {
   const raw = await read(path.join(procRoot, 'self/mountinfo'));
   const mounts = raw == null ? null : parseMounts(raw);
-  return Promise.all([{ name: 'Internal SSD', path: '/' }, { name: 'T7 drive', path: '/mnt/nas' }].map(async (disk) => {
+  const disks = [{ name: 'Internal SSD', path: '/' }, ...(t7Backup ? [{ name: 'T7 drive', path: '/mnt/nas' }] : [])];
+  return Promise.all(disks.map(async (disk) => {
     const mount = mounts?.filter((m) => m.target === disk.path && m.type !== 'autofs').at(-1);
     if (!mount) return { ...disk, mounted: mounts == null ? null : false, readOnly: null, totalBytes: null, freeBytes: null, usedPct: null };
     // Only touch the T7 filesystem after confirming its real mount, not just an autofs entry.
@@ -131,17 +132,21 @@ export async function checkHttp({ id, service, label, url, kind }, fetchImpl = f
   }
 }
 
-export function createDiagnostics({ procRoot, run, fetchImpl = fetch, now = Date.now }) {
+// `units` are the monitored services (null: all of them); each one's checks run only while it is monitored.
+// `t7Backup: false` leaves the T7 drive and its backup out, for a machine that has neither.
+export function createDiagnostics({ procRoot, run, fetchImpl = fetch, now = Date.now, units = null, t7Backup = true }) {
   let publicCache = null;
+  const monitored = (unit) => units == null || units.includes(unit);
   async function healthChecks() {
+    const ngrok = monitored('ngrok-proxy-llm.service');
     const [checks, agent] = await Promise.all([
       Promise.all([
         { id: 't3-local', service: 't3code.service', label: 'Local web', url: 'http://127.0.0.1:3773/', kind: 't3' },
         { id: 't3-tailnet', service: 't3code.service', label: 'Tailscale web', url: 'https://hp-laptop.tailf900b6.ts.net/', kind: 't3' },
         { id: 'cli-health', service: 'sh.brew.cliproxyapi.service', label: 'Backend health', url: 'http://127.0.0.1:8317/healthz', kind: 'cli' },
         { id: 'proxy-health', service: 'ngrok-proxy-llm.service', label: 'Proxy + backend', url: 'http://127.0.0.1:8330/health', kind: 'proxy' },
-      ].map((check) => checkHttp(check, fetchImpl, now))),
-      (async () => {
+      ].filter((check) => monitored(check.service)).map((check) => checkHttp(check, fetchImpl, now))),
+      !ngrok ? null : (async () => {
         try {
           const response = await fetchImpl('http://127.0.0.1:4040/api/tunnels', { signal: AbortSignal.timeout(2000), redirect: 'manual' });
           if (response.ok) return json(await limitedBody(response));
@@ -150,6 +155,7 @@ export function createDiagnostics({ procRoot, run, fetchImpl = fetch, now = Date
         } catch { return null; }
       })(),
     ]);
+    if (!ngrok) return checks;
     const tunnel = agent?.tunnels?.find((t) => ['http://localhost:8330', 'http://127.0.0.1:8330'].includes(t.config?.addr));
     let url = null;
     try {
@@ -170,7 +176,7 @@ export function createDiagnostics({ procRoot, run, fetchImpl = fetch, now = Date
   }
   return async () => {
     const [resource, disks, backup, tailscale, health] = await Promise.all([
-      resources(procRoot, run), storage(procRoot, run), backupStatus(run), tailscaleStatus(run), healthChecks(),
+      resources(procRoot, run), storage(procRoot, run, t7Backup), t7Backup ? backupStatus(run) : null, tailscaleStatus(run), healthChecks(),
     ]);
     return { ...resource, disks, backup, tailscale, healthChecks: health };
   };

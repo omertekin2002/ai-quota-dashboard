@@ -2060,3 +2060,25 @@ test('Weekly reserve is disabled, and Plans per day still works, when agentctl d
   assert.match(page.element('reserve-status').textContent, /needs a newer build-workflow/);
   assert.equal(page.element('plans-per-day').disabled, false);
 });
+
+// ---------- A server with the agent pipeline off (AGENT_PIPELINE=off) ----------
+test('with the agent pipeline off, the page drops its panel and Needs you tile and stops asking for them', async () => {
+  const urls = [];
+  const page = await glancePage({ pipeline: { disabled: true }, respond: (url) => { urls.push(url); } });
+  assert.equal(page.element('pipeline').hidden, true);
+  assert.equal(page.element('glance-attention-tile').hidden, true);
+  assert.equal(page.element('glance-attention').innerHTML, '', 'no "Pipeline unavailable" either');
+  assert.match(tileText(page, 'workspace'), /All OK/, 'the other tiles still render');
+  assert.match(tileText(page, 'capacity'), /%/);
+  urls.splice(0);
+  for (const i of page.intervals.filter((x) => x.ms === 60_000)) i.fn();
+  await settle();
+  assert.deepEqual(urls.splice(0), [], 'the 1-minute pipeline timer asks for nothing');
+  await page.element('refresh').onclick();
+  assert.deepEqual(urls.splice(0), ['/api/version', '/api/quotas?force', '/api/workspace?force'], 'Refresh');
+  page.tick();
+  assert.equal(page.element('pipeline').hidden, true, 'the 15-second re-render keeps it hidden');
+  // The strip drops to two columns, and to one on a phone.
+  assert.match(html, /\.overview:has\(> #glance-attention-tile\[hidden\]\) \{ grid-template-columns: minmax\(0, 3fr\) minmax\(0, 2fr\); \}/);
+  assert.match(html, /\.overview, \.overview:has\(> #glance-attention-tile\[hidden\]\) \{ grid-template-columns: minmax\(0, 1fr\);/);
+});

@@ -14,10 +14,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createQuotaCollector } from './quotas.mjs';
 import { parseAllowedHosts, isAllowedHost } from './hosts.mjs';
-import { getWorkspaceStatus, startWorkspaceMonitoring } from './workspace.mjs';
+import { getWorkspaceStatus, startWorkspaceMonitoring, SERVICES } from './workspace.mjs';
 import { getPipelineOverview, startPipelineOverview } from './pipeline-overview.mjs';
 import { createVersionMonitor, startVersionMonitoring } from './version.mjs';
 import { pipelineSettings, SettingsInputError } from './pipeline-settings.mjs';
+import { readFeatures } from './features.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -52,12 +53,15 @@ async function readJsonBody(req, allowedHosts) {
 
 // Returns an http.Server that isn't listening yet. The collectors are injected so tests can use fakes.
 // `getVersion` returns cached state only (see version.mjs), so /healthz never waits on git or a collector.
+// `agentPipeline: false` (AGENT_PIPELINE=off) answers /api/pipeline with { disabled: true }, so the page drops the
+// panel, and has no settings route, so nothing here runs agentctl.
 export function createDashboardServer({
   getQuotas, getWorkspaceStatus, getPipelineOverview, getVersion = () => UNKNOWN_VERSION, settings = pipelineSettings,
-  allowedHosts = parseAllowedHosts(), indexFile = path.join(HERE, 'index.html'), log = console.error,
+  allowedHosts = parseAllowedHosts(), indexFile = path.join(HERE, 'index.html'), log = console.error, agentPipeline = true,
 }) {
   const api = {
-    '/api/quotas': getQuotas, '/api/workspace': getWorkspaceStatus, '/api/pipeline': getPipelineOverview,
+    '/api/quotas': getQuotas, '/api/workspace': getWorkspaceStatus,
+    '/api/pipeline': agentPipeline ? getPipelineOverview : async () => ({ disabled: true }),
     '/api/version': async () => getVersion(),
     '/healthz': async () => ({ ok: true, ...getVersion(), uptimeSec: Math.floor(process.uptime()) }),
   };
@@ -77,7 +81,7 @@ export function createDashboardServer({
     }
     const send = (status, data) => res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(data));
     try {
-      if (url.pathname === '/api/pipeline/settings') {
+      if (url.pathname === '/api/pipeline/settings' && agentPipeline) {
         if (req.method === 'GET') send(200, await settings.get());
         else if (req.method === 'POST') send(200, await settings.set(await readJsonBody(req, allowedHosts)));
         else res.writeHead(405, { Allow: 'GET, POST' }).end();
@@ -123,17 +127,22 @@ async function main(argv = process.argv) {
     process.exit(0);
   }
 
+  const features = readFeatures();
+  const unknown = (features.services || []).filter((name) => !SERVICES.some((s) => [s.name, s.unit].some((n) => n.toLowerCase() === name)));
+  if (unknown.length) console.error(`WORKSPACE_SERVICES: ignoring unknown ${unknown.join(', ')}; known: ${SERVICES.map((s) => s.name).join(', ')}`);
+
   const version = createVersionMonitor();
   await version.start();
   const server = createDashboardServer({
-    getQuotas, getWorkspaceStatus, getPipelineOverview, getVersion: version.snapshot,
+    getQuotas, getWorkspaceStatus, getPipelineOverview, getVersion: version.snapshot, agentPipeline: features.agentPipeline,
     // Extra Host names to answer to, e.g. the MagicDNS name when published with `tailscale serve`.
     allowedHosts: parseAllowedHosts(process.env.ALLOWED_HOSTS),
   });
   const timers = [];
   server.listen(port, '127.0.0.1', () => {
     console.log(`AI quota dashboard → http://localhost:${server.address().port}`);
-    timers.push(startWorkspaceMonitoring(), startPipelineOverview(), startVersionMonitoring(version));
+    timers.push(startWorkspaceMonitoring(), startVersionMonitoring(version));
+    if (features.agentPipeline) timers.push(startPipelineOverview());
   });
 
   // systemd stops the service with SIGTERM. Stop taking requests, let open ones finish, then exit 0.

@@ -257,3 +257,17 @@ test('SIGTERM stops a running `node server.mjs` with exit code 0 within 5 second
     child.kill('SIGKILL');
   }
 });
+
+test('with the agent pipeline off, /api/pipeline answers { disabled: true } without calling its collector', async (t) => {
+  const { get, calls } = await start(t, { agentPipeline: false });
+  for (const pathname of ['/api/pipeline', '/api/pipeline?force']) {
+    const res = await get(pathname);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers['cache-control'], 'no-store');
+    assert.deepEqual(JSON.parse(res.body), { disabled: true });
+  }
+  assert.deepEqual(calls.pipeline, []);
+  // The other routes and the Host allow-list are unchanged.
+  assert.equal((await get('/api/pipeline', 'evil.example')).status, 403);
+  assert.equal((await get('/api/quotas')).status, 200);
+});

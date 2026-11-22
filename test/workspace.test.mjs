@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm, chmod } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { command, createWorkspaceMonitor, probeInternet } from '../workspace.mjs';
+import { command, createWorkspaceMonitor, monitoredServices, probeInternet } from '../workspace.mjs';
+import { readFeatures } from '../features.mjs';
 
 async function fixture(t, files = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'quota-workspace-'));
@@ -321,4 +322,44 @@ test('a failed run stays failed when its journal shows another refusal, or canno
   for (const service of [{ ...start }, { ...start, ActiveState: 'activating' }, { ...start, ExecMainExitTimestamp: '' }, { LoadState: 'not-found', ExecMainExitTimestamp: '' }]) {
     assert.equal((await read(FETCH_REFUSAL, updateUnits({ service }))).journal, 0, JSON.stringify(service));
   }
+});
+
+test('readFeatures: everything is on unless switched off, and WORKSPACE_SERVICES picks the services', () => {
+  assert.deepEqual(readFeatures({}), { agentPipeline: true, t7Backup: true, services: null });
+  for (const off of ['off', 'OFF', ' off ', '0', 'false', 'no']) assert.equal(readFeatures({ AGENT_PIPELINE: off }).agentPipeline, false, off);
+  for (const on of ['on', '1', 'true', 'yes', '']) assert.equal(readFeatures({ AGENT_PIPELINE: on }).agentPipeline, true, on);
+  assert.equal(readFeatures({ T7_BACKUP: 'off' }).t7Backup, false);
+  assert.deepEqual(readFeatures({ WORKSPACE_SERVICES: ' Tailscale , t3code.service,' }).services, ['tailscale', 't3code.service']);
+  assert.deepEqual(readFeatures({ WORKSPACE_SERVICES: 'None' }).services, []);
+  assert.equal(readFeatures({ WORKSPACE_SERVICES: ' ' }).services, null);
+  assert.deepEqual(monitoredServices(['tailscale', 't3code.service', 'nope']).map((s) => s.name), ['T3 Code', 'Tailscale']);
+  assert.equal(monitoredServices(null).length, 5);
+  assert.deepEqual(monitoredServices([]), []);
+});
+
+test('a machine without the agent pipeline, the T7 drive or some services leaves them out and never probes them', async (t) => {
+  const options = await fixture(t);
+  const ran = [], fetched = [];
+  const run = async (file, args) => { ran.push([file, ...args].join(' ')); return null; };
+  const fetchImpl = async (url) => { fetched.push(String(url)); return new Response('{}', { status: 503 }); };
+  const result = await createWorkspaceMonitor({ ...options, run, fetchImpl, services: ['tailscale'], agentPipeline: false, t7Backup: false })();
+  assert.deepEqual(result.services.map((s) => s.name), ['Tailscale']);
+  assert.deepEqual(result.diagnostics.healthChecks, []);
+  assert.deepEqual(result.diagnostics.disks.map((d) => d.name), ['Internal SSD']);
+  assert.equal(result.diagnostics.backup, null);
+  assert.equal('agentWorkflow' in result.diagnostics, false);
+  assert.ok(Array.isArray(result.history.events));
+  assert.deepEqual(fetched, [], 'no HTTP checks and no ngrok agent lookup');
+  assert.ok(!ran.some((c) => /t7-backup|agent-pump|cliproxyapi|ngrok|t3code|net-watchdog/.test(c)), ran.join('\n'));
+  assert.ok(ran.some((c) => c.startsWith('systemctl show tailscaled.service ')), ran.join('\n'));
+  assert.ok(!ran.some((c) => c.startsWith('systemctl --user show --property=')), 'no user unit to show, so no bare systemctl show');
+
+  // The defaults are unchanged: every service, its checks, the T7 drive and backup, and the agent workflow.
+  ran.length = 0; fetched.length = 0;
+  const all = await createWorkspaceMonitor({ ...options, run, fetchImpl })();
+  assert.equal(all.services.length, 5);
+  assert.deepEqual(all.diagnostics.healthChecks.map((c) => c.id), ['t3-local', 't3-tailnet', 'cli-health', 'proxy-health', 'ngrok-public']);
+  assert.deepEqual(all.diagnostics.disks.map((d) => d.name), ['Internal SSD', 'T7 drive']);
+  assert.ok(all.diagnostics.backup && all.diagnostics.agentWorkflow);
+  assert.ok(fetched.includes('http://127.0.0.1:4040/api/tunnels'));
 });

@@ -296,7 +296,8 @@ export function createWorkspaceHistory({ file = null } = {}) {
       services: Object.fromEntries(snapshot.services.map((s) => [s.unit, { state: s.state, startedAt: s.startedAt, restarts: s.automaticRestarts }])),
       health: Object.fromEntries(diagnostics.healthChecks.map((c) => [c.id, c.state])),
       disks: Object.fromEntries(diagnostics.disks.map((d) => [d.path, d.mounted === false ? 'missing' : d.readOnly ? 'read-only' : d.usedPct >= 90 ? 'low' : d.usedPct != null ? 'healthy' : 'unknown'])),
-      backup: diagnostics.backup.state, backupFinished: diagnostics.backup.finishedAt,
+      // No backup reading when the machine has no T7 drive (T7_BACKUP=off).
+      backup: diagnostics.backup?.state, backupFinished: diagnostics.backup?.finishedAt,
       // Replaced below once there is a previous reading to compare with.
       memoryRecorded: memoryLevel(snapshot), memoryHealthySince: null,
     };
@@ -464,12 +465,14 @@ export function createWorkspaceHistory({ file = null } = {}) {
       }
     }
     const backup = diagnostics.backup;
-    if (backup.lastSuccessAt && (!lastSuccessAt || backup.lastSuccessAt > lastSuccessAt)) {
-      lastSuccessAt = backup.lastSuccessAt;
-      add('backup', 'T7 backup completed successfully', 'info', lastSuccessAt);
+    if (backup) {
+      if (backup.lastSuccessAt && (!lastSuccessAt || backup.lastSuccessAt > lastSuccessAt)) {
+        lastSuccessAt = backup.lastSuccessAt;
+        add('backup', 'T7 backup completed successfully', 'info', lastSuccessAt);
+      }
+      if (previous && backup.state === 'failed' && backup.finishedAt !== previous.backupFinished) add('backup', 'T7 backup failed', 'critical', backup.finishedAt || now);
+      if (previous && backup.state === 'running' && previous.backup !== 'running') add('backup', 'T7 backup started');
     }
-    if (previous && backup.state === 'failed' && backup.finishedAt !== previous.backupFinished) add('backup', 'T7 backup failed', 'critical', backup.finishedAt || now);
-    if (previous && backup.state === 'running' && previous.backup !== 'running') add('backup', 'T7 backup started');
     // One sample per 25 seconds, regardless of how often visitors press Refresh.
     if (!samples.length || now - samples.at(-1).timestamp >= 25_000) samples.push({ timestamp: now, state: snapshot.internet.state, latencyMs: snapshot.internet.latencyMs });
     samples = samples.filter((s) => s.timestamp >= now - 30 * 60_000 && s.timestamp <= now).slice(-80);
