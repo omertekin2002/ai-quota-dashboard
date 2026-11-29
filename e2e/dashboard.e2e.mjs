@@ -143,7 +143,7 @@ const test = base.extend({
           const entry = (value, configValue, describe) => ({ value, configValue, overridden: value !== configValue, min: 0, max: 100, describe });
           return JSON.stringify({ version: 1, day: new Date().toISOString().slice(0, 10), plansToday: state.plansToday,
             settings: {
-              maxPlansPerDay: entry(state.maxPlansPerDay, 12, 'plans'), reservePct: entry(state.reservePct, 20, 'reserve'),
+              maxPlansPerDay: entry(state.maxPlansPerDay, 12, 'plans'), reservePct: { ...entry(state.reservePct, 20, 'reserve'), min: -1000 },
               maxWorkers: { ...entry(state.maxWorkers, 5, 'agents running at once when quota is normal (0 = launch nothing)'), max: 10 },
               maxStaleMinutes: { ...entry(120, 120, 'minutes before a quota reading counts as missing'), min: 10, max: 1440 },
             } });

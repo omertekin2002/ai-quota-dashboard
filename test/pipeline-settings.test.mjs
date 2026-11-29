@@ -30,7 +30,10 @@ test('settings are read and changed through agentctl, with arguments only (no sh
   calls.length = 0;
   await s.set({ reservePct: 15 });
   await s.set({ maxWorkers: 3 });
-  assert.deepEqual(calls, [['/bin/agentctl', 'set', 'reservePct', '15'], ['/bin/agentctl', 'set', 'maxWorkers', '3']]);
+  await s.set({ reservePct: -250 }); // a negative reserve plans for more than the week
+  await s.set({ reservePct: -1000 });
+  assert.deepEqual(calls, [['/bin/agentctl', 'set', 'reservePct', '15'], ['/bin/agentctl', 'set', 'maxWorkers', '3'],
+    ['/bin/agentctl', 'set', 'reservePct', '-250'], ['/bin/agentctl', 'set', 'reservePct', '-1000']]);
 });
 
 test('bad values and unknown names never reach agentctl', async () => {
@@ -39,7 +42,7 @@ test('bad values and unknown names never reach agentctl', async () => {
   for (const body of [null, [], {}, { maxPlansPerDay: -1 }, { maxPlansPerDay: 101 }, { maxPlansPerDay: 2.5 }, { maxPlansPerDay: '6' },
     { staleMinutes: 3 }, { maxPlansPerDay: 6, staleMinutes: 3 }, { __proto__: { maxPlansPerDay: 6 } },
     { maxWorkers: 11 }, { maxWorkers: -1 }, { maxStaleMinutes: 5 }, { memPerWorkerMb: 0 }, { minFreeMemMb: 8001 }, { toString: 1 }, { constructor: 1 },
-    { reservePct: -1 }, { reservePct: 101 }, { reservePct: 12.5 }, { reservePct: '15' }, { 'quota.reservePct': 15 }]) {
+    { reservePct: -1001 }, { reservePct: 101 }, { reservePct: '-250' }, { reservePct: 12.5 }, { reservePct: '15' }, { 'quota.reservePct': 15 }]) {
     await assert.rejects(s.set(body), SettingsInputError, JSON.stringify(body));
   }
   assert.deepEqual(calls, []);

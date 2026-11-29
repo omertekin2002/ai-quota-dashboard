@@ -886,7 +886,7 @@
     </form>
     <form class="pipeline-settings" id="reserve-form" novalidate>
       <label for="weekly-reserve">Weekly reserve %</label>
-      <input id="weekly-reserve" name="reservePct" type="number" inputmode="numeric" min="0" max="100" step="1" disabled aria-describedby="reserve-status">
+      <input id="weekly-reserve" name="reservePct" type="number" inputmode="numeric" min="-1000" max="100" step="1" disabled aria-describedby="reserve-status">
       <button type="submit" id="reserve-save" disabled>Save</button>
       <span class="settings-status" id="reserve-status" role="status">Loading…</span>
     </form>
@@ -1684,15 +1684,18 @@
     {
       name: 'reservePct', form: 'reserve-form', input: 'weekly-reserve', save: 'reserve-save', status: 'reserve-status',
       usage(s) {
-        const stop = 100 - s.value, week = data ? claudeWeek() : null, w = week?.w;
-        const head = stop <= 0 ? 'The pump launches nothing while all of the week is reserved' : `The pump stops at ${stop}% of the Claude weekly limit`;
+        // A negative reserve is a budget over 100%: the pump plans for it, and only the weekly limit itself stops it.
+        const budget = 100 - s.value, stop = Math.min(budget, 100), week = data ? claudeWeek() : null, w = week?.w;
+        const head = stop <= 0 ? 'The pump launches nothing while all of the week is reserved'
+          : budget > 100 ? `The pump plans for ${budget}% of the Claude weekly limit, so only the limit itself stops it`
+          : `The pump stops at ${stop}% of the Claude weekly limit`;
         if (week?.unusable) return `${head} · ${week.unusable}, so it runs at most one worker on filed issues whatever the reserve`;
         if (!w || stop <= 0) return head;
         return w.usedPct >= stop
           ? `${head} · ${w.usedPct}% used, so it’s waiting${w.resetsAt ? ` for the reset at ${fmtClock(w.resetsAt)}` : ''}`
           : `${head} · ${w.usedPct}% used`;
       },
-      saved: (v) => `Saved: ${v}% reserved, from the pump’s next run`,
+      saved: (v) => (v < 0 ? `Saved: ${v}%, so the pump plans for ${100 - v}% of the week, from its next run` : `Saved: ${v}% reserved, from the pump’s next run`),
     },
     // Worker and quota limits: agentctl's own description of each, so the two can't disagree.
     ...['maxWorkers', 'maxConcurrentPlans', 'fiveHourTightPct', 'aheadOfPacePct', 'fiveHourStopPct', 'maxStaleMinutes', 'minFreeMemMb', 'memPerWorkerMb'].map((name) => ({

@@ -1892,7 +1892,7 @@ const settingsOf = (value = 12, plansToday = 3, configValue = 12, reserve = 20) 
   version: 1, day: '2026-11-20', plansToday,
   settings: {
     maxPlansPerDay: { value, configValue, overridden: value !== configValue, min: 0, max: 100, describe: 'plans' },
-    reservePct: { value: reserve, configValue: 20, overridden: reserve !== 20, min: 0, max: 100, describe: 'reserve' },
+    reservePct: { value: reserve, configValue: 20, overridden: reserve !== 20, min: -1000, max: 100, describe: 'reserve' },
     ...limits,
   },
 });
@@ -2037,9 +2037,9 @@ test('Weekly reserve says where the pump stops against the Claude week, saves as
     await element('reserve-form').onsubmit({ preventDefault() {} });
     await settle();
   };
-  for (const bad of ['', '-1', '101', '12.5']) {
+  for (const bad of ['', '-1001', '101', '12.5']) {
     await submit(bad);
-    assert.match(element('reserve-status').textContent, /^Enter a whole number from 0 to 100/, bad);
+    assert.match(element('reserve-status').textContent, /^Enter a whole number from -1000 to 100/, bad);
   }
   assert.equal(posts.length, 0);
 
@@ -2060,6 +2060,35 @@ test('Weekly reserve says where the pump stops against the Claude week, saves as
   element('weekly-reserve').value = '100';
   await page.run('loadPipelineSettings()');
   assert.match(element('reserve-status').textContent, /^The pump launches nothing while all of the week is reserved/);
+});
+
+test('a negative Weekly reserve saves, and says the pump plans past the week and stops only at the limit', async () => {
+  const posts = [];
+  let current = settingsOf();
+  const page = await glancePage({
+    quotas: weekQuotas(70),
+    settings: (url, init) => {
+      if (init?.method === 'POST') { posts.push(JSON.parse(init.body)); current = settingsOf(12, 3, 12, JSON.parse(init.body).reservePct); }
+      return current;
+    },
+  });
+  const { element } = page;
+  element('weekly-reserve').value = '-250';
+  element('weekly-reserve').oninput();
+  await element('reserve-form').onsubmit({ preventDefault() {} });
+  await settle();
+  assert.deepEqual(posts, [{ reservePct: -250 }]);
+  assert.equal(element('reserve-status').textContent,
+    'Saved: -250%, so the pump plans for 350% of the week, from its next run · The pump plans for 350% of the Claude weekly limit, so only the limit itself stops it · 70% used');
+  await page.run('loadPipelineSettings()');
+  element('weekly-reserve').oninput();
+  assert.equal(element('reserve-status').textContent, 'The pump plans for 350% of the Claude weekly limit, so only the limit itself stops it · 70% used · config.json says 20');
+  // At the weekly limit it waits for the reset, as with any reserve.
+  const full = await glancePage({ quotas: weekQuotas(100), settings: settingsOf(12, 3, 12, -250) });
+  assert.match(full.element('reserve-status').textContent, /^The pump plans for 350% of the Claude weekly limit, so only the limit itself stops it · 100% used, so it’s waiting for the reset at .+ · config\.json says 20$/);
+  // 0 is still "the whole week", not a budget over it.
+  const zero = await glancePage({ quotas: weekQuotas(70), settings: settingsOf(12, 3, 12, 0) });
+  assert.match(zero.element('reserve-status').textContent, /^The pump stops at 100% of the Claude weekly limit · 70% used/);
 });
 
 test('Weekly reserve says the pump is waiting for the reset once Claude weekly use reaches its stop point', async () => {

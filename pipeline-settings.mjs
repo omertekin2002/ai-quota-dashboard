@@ -11,7 +11,8 @@ const TIMEOUT_MS = 20_000;
 
 // Names the page may change. agentctl knows the ranges; these are checked here too so nothing else reaches it.
 export const SETTINGS = {
-  maxPlansPerDay: { min: 0, max: 100 }, reservePct: { min: 0, max: 100 },
+  // A negative reserve plans for more than the week (-250 is a 350% budget).
+  maxPlansPerDay: { min: 0, max: 100 }, reservePct: { min: -1000, max: 100 },
   maxWorkers: { min: 0, max: 10 }, maxConcurrentPlans: { min: 0, max: 10 },
   fiveHourTightPct: { min: 0, max: 100 }, aheadOfPacePct: { min: 0, max: 100 }, fiveHourStopPct: { min: 0, max: 100 },
   maxStaleMinutes: { min: 10, max: 1440 }, minFreeMemMb: { min: 0, max: 8000 }, memPerWorkerMb: { min: 100, max: 4000 },
