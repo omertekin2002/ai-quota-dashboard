@@ -75,9 +75,10 @@ async function linuxTemperatures(sysRoot) {
 
 // Under WSL there is no hwmon or thermal zone: the sensors belong to Windows, and Windows reads a CPU's only through a
 // kernel driver. LibreHardwareMonitor, or an app built on it, publishes what it reads in WMI while it runs. Windows'
-// own ACPI thermal zones need no driver, but many desktops have none.
+// own ACPI thermal zones need no driver, but many desktops have none. /proc/meminfo is the WSL VM's share of RAM, so
+// the same query also reads Windows' own memory, which includes that VM.
 export const POWERSHELL = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe';
-const WINDOWS_SENSORS = `
+const WINDOWS_STATUS = `
 $ErrorActionPreference = 'SilentlyContinue'
 $ns = 'root/LibreHardwareMonitor'
 $types = @{}
@@ -87,10 +88,12 @@ $sensors = @(Get-CimInstance -Namespace $ns -ClassName Sensor -Filter "SensorTyp
   @{ hardware = [string]$_.Parent; type = $types[[string]$_.Parent]; value = $(if ($null -ne $v -and -not [double]::IsNaN($v)) { [double]$v } else { $null }) }
 })
 $zones = @(Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation | ForEach-Object { [double]$_.HighPrecisionTemperature })
-ConvertTo-Json -Compress -Depth 4 -InputObject @{ sensors = $sensors; zones = $zones }
+$os = Get-CimInstance Win32_OperatingSystem -Property TotalVisibleMemorySize, FreePhysicalMemory, TotalVirtualMemorySize, FreeVirtualMemory
+$memory = $(if ($os) { @{ total = $os.TotalVisibleMemorySize; free = $os.FreePhysicalMemory; commitLimit = $os.TotalVirtualMemorySize; commitFree = $os.FreeVirtualMemory } } else { $null })
+ConvertTo-Json -Compress -Depth 4 -InputObject @{ sensors = $sensors; zones = $zones; memory = $memory }
 `;
 // -EncodedCommand (UTF-16LE base64), so no quoting has to survive the trip through WSL interop.
-const WINDOWS_SENSORS_ARGS = ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(WINDOWS_SENSORS, 'utf16le').toString('base64')];
+const WINDOWS_STATUS_ARGS = ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(WINDOWS_STATUS, 'utf16le').toString('base64')];
 
 function windowsKind(type, hardware) {
   if (type === 'Cpu' || /^\/(amd|intel)cpu\//.test(hardware)) return 'CPU';
@@ -100,9 +103,7 @@ function windowsKind(type, hardware) {
 }
 
 // LibreHardwareMonitor's readings, hottest per device as on Linux; else the ACPI zones, in tenths of a kelvin.
-export function parseWindowsSensors(raw) {
-  let data;
-  try { data = JSON.parse(String(raw ?? '').replace(/^\uFEFF/, '')); } catch { return []; }
+function windowsTemperatures(data) {
   const devices = new Map();
   for (const s of Array.isArray(data?.sensors) ? data.sensors : []) {
     const hardware = String(s?.hardware ?? ''), name = windowsKind(s?.type, hardware), celsius = number(s?.value);
@@ -116,16 +117,33 @@ export function parseWindowsSensors(raw) {
   }).filter(Boolean);
 }
 
-// Starting PowerShell costs Windows a second or so of CPU. While it finds nothing (LibreHardwareMonitor isn't running),
-// it is asked again only every 2 minutes, and the empty answer stands in between.
-function createWindowsSensors({ run, now }) {
-  let empty = null;
-  return async () => {
-    if (empty != null && now() - empty < 120_000) return [];
-    const sensors = parseWindowsSensors(await run(POWERSHELL, WINDOWS_SENSORS_ARGS, { timeout: 10_000 }));
-    empty = sensors.length ? null : now();
-    return sensors;
+// Win32_OperatingSystem, in kB. "Used" is what Task Manager calls in use: everything but the available (free, zeroed
+// and standby) pages. The commit charge, against physical memory plus the page file, is what Windows runs out of.
+function windowsMemory(m) {
+  const total = number(m?.total), free = number(m?.free), limit = number(m?.commitLimit), commitFree = number(m?.commitFree);
+  if (!(total > 0) || free == null || free < 0 || free > total) return null;
+  const commit = limit > 0 && commitFree != null && commitFree >= 0 && commitFree <= limit;
+  return {
+    totalBytes: total * 1024,
+    availableBytes: free * 1024,
+    usedBytes: (total - free) * 1024,
+    usedPct: 100 * (1 - free / total),
+    committedBytes: commit ? (limit - commitFree) * 1024 : null,
+    commitLimitBytes: commit ? limit * 1024 : null,
   };
+}
+
+// What the PowerShell query printed. PowerShell that fails, times out or prints something else reads as no sensors
+// and no memory reading, not as an error.
+export function parseWindowsStatus(raw) {
+  let data = null;
+  try { data = JSON.parse(String(raw ?? '').replace(/^\uFEFF/, '')); } catch { /* not JSON */ }
+  return { temperatures: windowsTemperatures(data), memory: windowsMemory(data?.memory) };
+}
+
+// Starting PowerShell costs Windows half a second or so of CPU, so each reading (every 30 seconds) asks it once.
+async function windowsStatus(run) {
+  return parseWindowsStatus(await run(POWERSHELL, WINDOWS_STATUS_ARGS, { timeout: 10_000 }));
 }
 
 async function isWsl(procRoot) {
@@ -298,7 +316,6 @@ export function createWorkspaceMonitor({
   const monitored = monitoredServices(services);
   const diagnostics = createDiagnostics({ procRoot, run, fetchImpl, now, units: monitored.map((s) => s.unit), t7Backup });
   const recordHistory = createWorkspaceHistory({ file: historyFile });
-  const windowsSensors = createWindowsSensors({ run, now });
   const agentWorkflow = agentPipeline ? createAgentWorkflowMonitor({ procRoot, run, now, workflowHome, repoRoot, t3Worktrees }) : async () => null;
   return async function getStatus(force = false) {
     // Independent from the provider quota cache; coalesce concurrent requests.
@@ -306,20 +323,18 @@ export function createWorkspaceMonitor({
     inflight ??= (async () => {
       if (platform !== 'linux') return { generatedAt: now(), supported: false };
       const wsl = await isWsl(procRoot);
-      const temperatures = async () => {
-        const linux = await linuxTemperatures(sysRoot);
-        return linux.length || !wsl ? linux : windowsSensors();
-      };
-      const [sensors, memory, internet, services, autoUpdate, model, uptime, diagnostic, workflow] = await Promise.all([
-        temperatures(), memoryStatus(procRoot), internetStatus(run, probe, sysRoot),
+      const [linuxSensors, windows, memory, internet, services, autoUpdate, model, uptime, diagnostic, workflow] = await Promise.all([
+        linuxTemperatures(sysRoot), wsl ? windowsStatus(run) : null, memoryStatus(procRoot), internetStatus(run, probe, sysRoot),
         serviceStatus(run, monitored), autoUpdateStatus(run, classified), text(path.join(sysRoot, 'class/dmi/id/product_name')), text(path.join(procRoot, 'uptime')), diagnostics(), agentWorkflow(),
       ]);
       if (workflow) diagnostic.agentWorkflow = workflow;
       const snapshot = {
         generatedAt: now(), supported: true, model: model || 'Linux computer',
         uptimeSec: number(uptime?.split(/\s+/)[0]) ?? os.uptime(),
-        // On WSL, sensors come from Windows; the page says what would make them readable.
-        wsl, temperatures: sensors, memory, internet, services, autoUpdate, diagnostics: diagnostic,
+        // On WSL, sensors come from Windows; the page says what would make them readable. `memory` is the WSL VM's,
+        // `windowsMemory` the whole PC's (null outside WSL, or when Windows doesn't answer).
+        wsl, temperatures: linuxSensors.length || !windows ? linuxSensors : windows.temperatures, memory,
+        windowsMemory: windows?.memory ?? null, internet, services, autoUpdate, diagnostics: diagnostic,
       };
       // The history keeps when GitHub became unreachable and when a run last succeeded, across restarts.
       const { autoUpdate: updateHistory, ...history } = await recordHistory(snapshot);

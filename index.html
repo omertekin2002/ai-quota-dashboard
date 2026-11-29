@@ -438,7 +438,7 @@
   .workspace-note.warning { color: var(--warning-ink); }
 
   /* Workspace computer metrics */
-  .machine-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 18px 0; }
+  .machine-metrics { display: grid; grid-template-columns: repeat(var(--metric-columns, 3), minmax(0, 1fr)); gap: 12px; margin: 18px 0; }
   .machine-metric {
     min-width: 0;
     background: var(--muted-subtle);
@@ -1029,6 +1029,8 @@
   const tempLevel = (sensor) => (sensor?.criticalCelsius != null
     ? (sensor.celsius >= sensor.criticalCelsius ? 'critical' : sensor.celsius >= sensor.criticalCelsius - 10 ? 'warning' : '') : '');
   const memoryLevelOf = (ws) => (['warning', 'critical'].includes(ws.diagnostics?.memoryLevel) ? ws.diagnostics.memoryLevel : '');
+  // Windows' memory under WSL, by the same available-RAM thresholds as Linux's: ≤10% available warns, ≤5% is critical.
+  const windowsMemoryLevel = (m) => (m ? (m.usedPct >= 95 ? 'critical' : m.usedPct >= 90 ? 'warning' : '') : '');
   const internetLevel = (net) => (net?.state === 'online' ? 'healthy' : net?.state === 'offline' ? 'critical' : 'warning');
   const diskLevel = (disk) => (disk.mounted === false || disk.readOnly || disk.usedPct >= 95 ? 'critical' : disk.usedPct >= 90 ? 'warning' : '');
   function backupStatus(backup) {
@@ -1056,6 +1058,7 @@
     }
     const memory = memoryLevelOf(ws);
     add(memory, MEMORY_LABELS[memory]);
+    if (ws.wsl) add(windowsMemoryLevel(ws.windowsMemory), `Windows memory ${Math.round(ws.windowsMemory?.usedPct)}% used`);
     if (ws.internet) add(internetLevel(ws.internet), INTERNET_CONDITIONS[ws.internet.state] || INTERNET_CONDITIONS.unknown);
     const sensor = sensorOf(ws);
     add(tempLevel(sensor), `${sensor?.name} at ${Math.round(sensor?.celsius)}°C`);
@@ -1167,9 +1170,9 @@
     const sensor = sensorOf(workspace);
     const tempDetail = sensor
       ? [sensor.name, ...workspace.temperatures.filter((s) => s !== sensor).map((s) => `${s.name} ${Math.round(s.celsius)}°C`)].join(' · ')
-      // Under WSL the sensors are Windows': see "CPU temperature on WSL" in the README.
+      // Under WSL the sensors are Windows': see "Windows readings on WSL" in the README.
       : workspace.wsl ? 'No Windows sensors · start LibreHardwareMonitor on Windows' : 'No readable temperature sensors';
-    const memory = workspace.memory;
+    const memory = workspace.memory, win = workspace.windowsMemory;
     const net = workspace.internet;
     const netLabels = { online: 'Online', limited: 'Limited', portal: 'Sign-in needed', offline: 'Offline', unknown: 'Unknown' };
     const netDetails = { online: `Internet reachable · ${net.latencyMs} ms`, limited: 'HTTPS checks failed; network connected', portal: 'Network sign-in may be required', offline: 'No internet connection detected', unknown: 'Could not verify internet access' };
@@ -1177,9 +1180,11 @@
     const internetDetail = [networkName, net.signalPct != null ? `${net.signalPct}% signal` : '', netDetails[net.state] || netDetails.unknown].filter(Boolean).join(' · ');
     const metrics = [
       machineMetric('Temperature', sensor ? `${Math.round(sensor.celsius)}°C` : '—', tempDetail, tempLevel(sensor)),
-      machineMetric('Memory', memory ? `${Math.round(memory.usedPct)}%` : '—', memory ? `${gib(memory.usedBytes)} / ${gib(memory.totalBytes)} used${memory.swapUsedBytes != null ? ` · ${gib(memory.swapUsedBytes)} swap` : ''}` : 'Memory reading unavailable', memoryLevelOf(workspace), memory?.usedPct),
+      // Under WSL, /proc/meminfo is the VM's share of RAM; Windows' own tile counts the whole PC, that VM included.
+      machineMetric(workspace.wsl ? 'WSL memory' : 'Memory', memory ? `${Math.round(memory.usedPct)}%` : '—', memory ? `${gib(memory.usedBytes)} / ${gib(memory.totalBytes)} used${memory.swapUsedBytes != null ? ` · ${gib(memory.swapUsedBytes)} swap` : ''}` : 'Memory reading unavailable', memoryLevelOf(workspace), memory?.usedPct),
+      workspace.wsl && machineMetric('Windows memory', win ? `${Math.round(win.usedPct)}%` : '—', win ? `${gib(win.usedBytes)} / ${gib(win.totalBytes)} used${win.committedBytes != null ? ` · ${gib(win.committedBytes)} / ${gib(win.commitLimitBytes)} committed` : ''}` : 'Windows memory reading unavailable', windowsMemoryLevel(win), win?.usedPct),
       machineMetric('Internet', netLabels[net.state] || 'Unknown', internetDetail, internetLevel(net)),
-    ];
+    ].filter(Boolean);
     const services = workspace.services.map((s) => {
       const serviceChecks = healthChecksOf(workspace, s);
       const failedCheck = serviceChecks.some((c) => c.state === 'unhealthy');
@@ -1192,7 +1197,7 @@
       const restarts = s.automaticRestarts != null ? `<div class="service-meta">${s.automaticRestarts} auto restarts${s.startedAt ? ` · up ${esc(fmtDur((Date.now() - s.startedAt) / 1000))}` : ''}</div>` : '';
       return `<li><div class="service-name">${esc(s.name)}</div><div class="service-state ${level}"><span class="health-dot" aria-hidden="true"></span>${esc(SERVICE_STATES[s.state] || s.state)}${failedCheck && s.state === 'running' ? ' · Check failed' : ''}</div>${checks}${restarts}</li>`;
     }).join('');
-    $('workspace-content').innerHTML = `<div class="machine-metrics">${metrics.join('')}</div><ul class="services" aria-label="Services">${services}</ul>${renderAutoUpdate(workspace.autoUpdate)}`;
+    $('workspace-content').innerHTML = `<div class="machine-metrics" style="--metric-columns:${metrics.length}">${metrics.join('')}</div><ul class="services" aria-label="Services">${services}</ul>${renderAutoUpdate(workspace.autoUpdate)}`;
     renderDiagnostics(workspaceOpen, tick);
   }
 

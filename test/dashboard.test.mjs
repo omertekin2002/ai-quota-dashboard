@@ -761,15 +761,32 @@ test('the Workspace panel reads temperature, memory and internet, with no batter
   const workspace = { generatedAt: now, supported: true, model: 'Linux computer', uptimeSec: 100, temperatures: [], memory: null,
     internet: { state: 'online', latencyMs: 5 }, services: [], autoUpdate: null };
   const { element, run } = await loadDashboard({ workspace });
-  const labels = () => [...element('workspace-content').innerHTML.matchAll(/<div class="metric-label">([^<]*)</g)].map((m) => m[1]);
-  const temperature = () => element('workspace-content').innerHTML.match(/Temperature<\/div>\s*<div class="metric-value[^"]*">([^<]*)<\/div>\s*<div class="metric-detail">([^<]*)</).slice(1);
+  const html = () => element('workspace-content').innerHTML;
+  const labels = () => [...html().matchAll(/<div class="metric-label">([^<]*)</g)].map((m) => m[1]);
+  const tile = (label) => html().match(new RegExp(`>${label}</div>\\s*<div class="metric-value([^"]*)">([^<]*)</div>\\s*<div class="metric-detail">([^<]*)<`)).slice(1).map((s) => s.trim());
   run('renderWorkspace();');
   assert.deepEqual(labels(), ['Temperature', 'Memory', 'Internet']);
-  assert.deepEqual(temperature(), ['—', 'No readable temperature sensors']);
+  assert.ok(html().includes('style="--metric-columns:3"'));
+  assert.deepEqual(tile('Temperature'), ['', '—', 'No readable temperature sensors']);
   run('workspace.wsl = true; renderWorkspace();');
-  assert.deepEqual(temperature(), ['—', 'No Windows sensors · start LibreHardwareMonitor on Windows']);
+  assert.deepEqual(tile('Temperature'), ['', '—', 'No Windows sensors · start LibreHardwareMonitor on Windows']);
   run('workspace.temperatures = [{ name: "CPU", celsius: 51.5, criticalCelsius: null }, { name: "GPU", celsius: 40, criticalCelsius: null }]; renderWorkspace();');
-  assert.deepEqual(temperature(), ['52°C', 'CPU · GPU 40°C']);
+  assert.deepEqual(tile('Temperature'), ['', '52°C', 'CPU · GPU 40°C']);
+
+  // Under WSL, the VM's memory and Windows' own get a tile each, four to a row.
+  assert.deepEqual(labels(), ['Temperature', 'WSL memory', 'Windows memory', 'Internet']);
+  assert.ok(html().includes('style="--metric-columns:4"'));
+  assert.deepEqual(tile('Windows memory'), ['', '—', 'Windows memory reading unavailable']);
+  const GiB = 1024 ** 3;
+  run(`workspace.windowsMemory = { totalBytes: ${16 * GiB}, usedBytes: ${12.9 * GiB}, usedPct: 80.6, committedBytes: ${23.6 * GiB}, commitLimitBytes: ${28.9 * GiB} }; renderWorkspace();`);
+  assert.deepEqual(tile('Windows memory'), ['', '81%', '12.9 GiB / 16.0 GiB used · 23.6 GiB / 28.9 GiB committed']);
+  assert.equal(run('workspaceConditions(workspace).length'), 0);
+  run('workspace.windowsMemory.committedBytes = null; workspace.windowsMemory.usedPct = 91; renderWorkspace();');
+  assert.deepEqual(tile('Windows memory'), ['warning', '91%', '12.9 GiB / 16.0 GiB used']);
+  assert.deepEqual(JSON.parse(run('JSON.stringify(workspaceConditions(workspace))')), [{ level: 'warning', text: 'Windows memory 91% used' }]);
+  run('workspace.windowsMemory.usedPct = 96; renderWorkspace();');
+  assert.equal(tile('Windows memory')[0], 'critical');
+  assert.deepEqual(JSON.parse(run('JSON.stringify(workspaceConditions(workspace))')), [{ level: 'critical', text: 'Windows memory 96% used' }]);
 });
 
 test('the Workspace panel shows the auto-update row in every state, with text warnings for failures and a stopped timer', async () => {

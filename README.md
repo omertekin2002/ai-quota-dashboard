@@ -82,8 +82,8 @@ While every reading is healthy, the panel collapses to one line in its header, s
 
 The readings are:
 
-- CPU temperature, plus GPU and SSD temperatures when their sensors are readable. Under WSL they come from Windows; see [CPU temperature on WSL](#cpu-temperature-on-wsl).
-- Memory usage (using Linux's available-memory reading), swap usage, and uptime.
+- CPU temperature, plus GPU and SSD temperatures when their sensors are readable. Under WSL they come from Windows; see [Windows readings on WSL](#windows-readings-on-wsl).
+- Memory usage (using Linux's available-memory reading), swap usage, and uptime. Under WSL that tile is **WSL memory**, the VM's share of RAM, and a **Windows memory** tile beside it shows the whole PC's; see [Windows readings on WSL](#windows-readings-on-wsl).
 - The connected Wi-Fi network's name (SSID), or the wired connection's name, along with internet reachability and the HTTPS check's response time. Either Google's or Cloudflare's connectivity endpoint can confirm access; NetworkManager helps distinguish a disconnected link, limited connectivity, and a sign-in portal when both checks fail.
 - Whether **CLIProxyAPI**, **ngrok-proxy-llm**, **T3 Code**, **Tailscale**, and the **network watchdog** are running, with automatic restart counts and service uptime. HTTP checks separately verify T3's local page and Tailscale route, CLIProxyAPI's `/healthz`, the retry proxy's backend-aware `/health`, and its public ngrok route. They don't send LLM requests or refresh credentials.
 - An **Auto-update** row for the updater in [Keeping hp-laptop up to date](#keeping-hp-laptop-up-to-date), such as "Auto-update: last run 19:45 ✓ · next 20:00". A failed run shows a ⚠ warning with its exit status and the `journalctl --user -u ai-quota-dashboard-update` command that explains it; a stopped timer gets its own ⚠ warning. A run that only couldn't reach GitHub (state `unreachable`, see [below](#keeping-hp-laptop-up-to-date)) is a quiet, muted row for the first 2 hours of the streak, such as "Auto-update: couldn't reach GitHub at 19:15 · last updated 18:45 · next 19:30", and doesn't count as a warning on the At a glance tile or the panel. Past 2 hours it becomes "⚠ couldn't reach GitHub for 3h (since 16:15)" with the `journalctl` hint, and counts as a warning ("Auto-update can't reach GitHub"). On a machine without the updater units the row just says "not installed". It comes from one read-only `systemctl --user show` of `ai-quota-dashboard-update.service` and its timer, published as `autoUpdate` in `/api/workspace`, with the history's `unreachableSince`, `lastOkAt`, `unreachableForMs` and `unreachableWarning` added, so the page needs no clock logic of its own.
@@ -234,16 +234,16 @@ Open `https://<machine>.<tailnet>.ts.net:8443` from any device signed in to the 
 
 The [auto-updater](#keeping-hp-laptop-up-to-date) is optional here. It refuses to run while the checkout has local changes.
 
-### CPU temperature on WSL
+### Windows readings on WSL
 
-WSL 2 has no hwmon sensors or thermal zones, and Windows reads a CPU's temperature only through a kernel driver. So when `/proc/sys/kernel/osrelease` says the kernel is Microsoft's and Linux has no sensors, the dashboard asks Windows. It runs `powershell.exe` from `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/` with a read-only WMI query:
+WSL 2 has no hwmon sensors or thermal zones, Windows reads a CPU's temperature only through a kernel driver, and `/proc/meminfo` describes only the WSL VM, which gets a share of the PC's RAM (`memory=` in `.wslconfig`). So when `/proc/sys/kernel/osrelease` says the kernel is Microsoft's, each reading (every 30 seconds) runs `powershell.exe` from `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/` once, with a read-only WMI query for:
 
-1. LibreHardwareMonitor's `root/LibreHardwareMonitor` namespace, which it publishes while it runs: the hottest CPU, GPU and SSD reading of each device, as on Linux.
-2. Otherwise, Windows' ACPI thermal zones (`Win32_PerfFormattedData_Counters_ThermalZoneInformation`), shown as "System". Many desktops have none.
+1. Temperatures, used only when Linux has no sensors. First LibreHardwareMonitor's `root/LibreHardwareMonitor` namespace, which it publishes while it runs: the hottest CPU, GPU and SSD reading of each device, as on Linux. Otherwise Windows' ACPI thermal zones (`Win32_PerfFormattedData_Counters_ThermalZoneInformation`), shown as "System". Many desktops have none.
+2. Windows' memory, from `Win32_OperatingSystem`, published as `windowsMemory` in `/api/workspace`. The **Windows memory** tile shows memory in use as Task Manager counts it (everything but available memory), which includes the WSL VM, and the commit charge against its limit (RAM plus the page file), such as "12.9 GiB / 15.9 GiB used · 23.6 GiB / 28.9 GiB committed". It uses the Linux tile's thresholds: a warning at ≤10% available and critical at ≤5%, which also count on the At a glance tile ("Windows memory 91% used"). The incident history doesn't record them.
 
-To get a reading, run [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) on Windows as administrator, which its driver needs. To keep it running, turn on **Options → Run On Windows Startup** and **Start Minimized**. An app built on LibreHardwareMonitor that publishes the same WMI namespace works too. The dashboard needs no setting for it.
+To get a temperature, run [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) on Windows as administrator, which its driver needs. To keep it running, turn on **Options → Run On Windows Startup** and **Start Minimized**. An app built on LibreHardwareMonitor that publishes the same WMI namespace works too. The dashboard needs no setting for it.
 
-While nothing answers, the Temperature tile says "No Windows sensors · start LibreHardwareMonitor on Windows", and the dashboard asks again every 2 minutes, because each query starts PowerShell. Once a reading is found it is read with every refresh, every 30 seconds. LibreHardwareMonitor gives no critical temperature, so the tile shows the reading without warning levels.
+While no sensor answers, the Temperature tile says "No Windows sensors · start LibreHardwareMonitor on Windows". LibreHardwareMonitor gives no critical temperature, so the tile shows the reading without warning levels. If PowerShell fails or takes longer than 10 seconds, the Windows memory tile says "Windows memory reading unavailable" until the next reading.
 
 ## Keeping hp-laptop up to date
 
@@ -290,6 +290,7 @@ systemctl --user disable --now ai-quota-dashboard-update.timer  # pause it
 | `ANTIGRAVITY_OAUTH_CLIENT_ID`, `ANTIGRAVITY_OAUTH_CLIENT_SECRET` | (empty) — the OAuth client for `antigravity-oauth-token` logins, which don't include it |
 | `ALLOWED_HOSTS` | (empty) — comma-separated extra hostnames to accept, e.g. your Tailscale MagicDNS name |
 | `AGENTCTL` | `~/.local/bin/agentctl` — the build-workflow CLI the pipeline panel runs |
+| `BUILD_WORKFLOW_DIR` | `~/Desktop/Grind/build-workflow` — the build-workflow checkout the Agentctl & build-workflow card reads `config.json` from and matches processes in |
 | `AGENT_PIPELINE` | on — `off` drops the Agent pipeline and never runs agentctl (see [Running on WSL](#running-on-wsl)) |
 | `T7_BACKUP` | on — `off` drops the T7 drive and its backup |
 | `WORKSPACE_SERVICES` | all — comma-separated services to monitor, by name or unit, or `none` |

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm, chmod } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { command, createWorkspaceMonitor, monitoredServices, parseWindowsSensors, POWERSHELL, probeInternet } from '../workspace.mjs';
+import { command, createWorkspaceMonitor, monitoredServices, parseWindowsStatus, POWERSHELL, probeInternet } from '../workspace.mjs';
 import { readFeatures } from '../features.mjs';
 
 async function fixture(t, files = {}) {
@@ -56,18 +56,22 @@ test('missing hardware and unavailable commands stay unknown rather than healthy
   assert.ok(result.services.every((s) => s.state === 'unknown'));
 });
 
-// What LibreHardwareMonitor's WMI classes give the PowerShell query, as it prints them.
-const LHM = JSON.stringify({ zones: [], sensors: [
+// What the PowerShell query prints: LibreHardwareMonitor's WMI sensors, and Win32_OperatingSystem's memory in kB.
+const WIN_MEMORY = { total: 16 * 1024 ** 2, free: 4 * 1024 ** 2, commitLimit: 28 * 1024 ** 2, commitFree: 7 * 1024 ** 2 };
+const LHM = JSON.stringify({ zones: [], memory: WIN_MEMORY, sensors: [
   { hardware: '/amdcpu/0', type: 'Cpu', value: 48.25 }, { hardware: '/amdcpu/0', type: 'Cpu', value: 51.5 },
   { hardware: '/amdcpu/0', type: 'Cpu', value: null }, { hardware: '/gpu-amd/0', type: 'GpuAmd', value: 40 },
   { hardware: '/nvme/0', type: 'Storage', value: 38 }, { hardware: '/nvme/1', type: 'Storage', value: 36 },
   { hardware: '/lpc/nct6798d', type: 'SuperIO', value: 30 }, { hardware: '/amdcpu/0', type: 'Cpu', value: 400 },
 ] });
 
-test('under WSL, with no Linux sensors, temperatures come from Windows through PowerShell', async (t) => {
+test('under WSL, temperatures and Windows memory come from one PowerShell query per reading', async (t) => {
   const calls = [];
   let now = 1_800_000_000_000, answer = `\uFEFF${LHM}\r\n`;
-  const options = await fixture(t, { 'proc/sys/kernel/osrelease': '6.18.58.1-microsoft-standard-WSL2' });
+  const options = await fixture(t, {
+    'proc/sys/kernel/osrelease': '6.18.58.1-microsoft-standard-WSL2',
+    'proc/meminfo': 'MemTotal: 8000 kB\nMemAvailable: 6000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB',
+  });
   const monitor = createWorkspaceMonitor({ ...options, now: () => now,
     run: async (file, args, opts) => { if (file === POWERSHELL) { calls.push({ args, opts }); return answer; } return null; } });
   const result = await monitor();
@@ -75,47 +79,58 @@ test('under WSL, with no Linux sensors, temperatures come from Windows through P
   // The hottest plausible reading per device, CPU first; the Super I/O chip's board sensors aren't CPU, GPU or SSD.
   assert.deepEqual(result.temperatures.map((s) => [s.name, s.celsius, s.criticalCelsius]),
     [['CPU', 51.5, null], ['GPU', 40, null], ['SSD', 38, null], ['SSD', 36, null]]);
+  // The WSL VM's memory still comes from /proc/meminfo; Windows' is the whole PC's.
+  assert.equal(result.memory.totalBytes, 8000 * 1024);
+  assert.deepEqual(result.windowsMemory, {
+    totalBytes: 16 * 1024 ** 3, availableBytes: 4 * 1024 ** 3, usedBytes: 12 * 1024 ** 3, usedPct: 75,
+    committedBytes: 21 * 1024 ** 3, commitLimitBytes: 28 * 1024 ** 3,
+  });
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].args.slice(0, 3), ['-NoProfile', '-NonInteractive', '-EncodedCommand']);
   const script = Buffer.from(calls[0].args[3], 'base64').toString('utf16le');
-  assert.ok(script.includes('root/LibreHardwareMonitor') && script.includes("SensorType='Temperature'"), script);
+  for (const part of ['root/LibreHardwareMonitor', "SensorType='Temperature'", 'Win32_OperatingSystem', 'FreePhysicalMemory']) assert.ok(script.includes(part), part);
   assert.equal(calls[0].opts.timeout, 10_000);
 
-  // LibreHardwareMonitor stops: Windows' ACPI zones, in tenths of a kelvin, are next; none means no reading.
-  answer = JSON.stringify({ sensors: [], zones: [3131, 0] });
+  // LibreHardwareMonitor stops: Windows' ACPI zones, in tenths of a kelvin, are next; none means no reading. Memory is
+  // still read, so PowerShell is asked with every reading.
+  answer = JSON.stringify({ sensors: [], zones: [3131, 0], memory: WIN_MEMORY });
   now += 20_000;
   assert.deepEqual((await monitor()).temperatures, [{ name: 'System', celsius: 40, criticalCelsius: null }]);
-  answer = JSON.stringify({ sensors: [], zones: [] });
+  answer = JSON.stringify({ sensors: [], zones: [], memory: { ...WIN_MEMORY, free: 1024 ** 2, commitFree: null } });
   now += 20_000;
-  assert.deepEqual((await monitor()).temperatures, []);
-  // Finding nothing, PowerShell is asked again only after 2 minutes.
-  answer = LHM;
-  now += 60_000;
-  assert.deepEqual((await monitor()).temperatures, []);
+  const empty = await monitor();
+  assert.deepEqual(empty.temperatures, []);
+  // Without a readable commit charge, only physical memory is shown.
+  assert.deepEqual([empty.windowsMemory.usedPct, empty.windowsMemory.committedBytes, empty.windowsMemory.commitLimitBytes], [93.75, null, null]);
   assert.equal(calls.length, 3);
-  now += 61_000;
-  assert.equal((await monitor()).temperatures[0].celsius, 51.5);
-  assert.equal(calls.length, 4);
 
-  // PowerShell that fails, times out or prints something else reads as no sensors, not as an error.
-  for (const raw of [null, '', 'Get-CimInstance : Invalid namespace', '{"sensors":"x"}']) assert.deepEqual(parseWindowsSensors(raw), []);
+  // PowerShell that fails, times out or prints something else reads as no sensors and no memory, not as an error.
+  answer = null;
+  now += 20_000;
+  assert.deepEqual([(await monitor()).temperatures, (await monitor()).windowsMemory], [[], null]);
+  for (const raw of [null, '', 'Get-CimInstance : Invalid namespace', '{"sensors":"x","memory":"y"}', '{"memory":{"total":0,"free":0}}', '{"memory":{"total":100,"free":200}}']) {
+    assert.deepEqual(parseWindowsStatus(raw), { temperatures: [], memory: null }, String(raw));
+  }
 });
 
 test('Linux sensors win under WSL, and outside WSL PowerShell is never started', async (t) => {
-  for (const osrelease of ['6.18.58.1-microsoft-standard-WSL2', '6.8.0-45-generic']) {
+  for (const [osrelease, wsl] of [['6.18.58.1-microsoft-standard-WSL2', true], ['6.8.0-45-generic', false]]) {
     let started = false;
     const options = await fixture(t, {
       'proc/sys/kernel/osrelease': osrelease,
       'sys/class/hwmon/hwmon0/name': 'k10temp',
       'sys/class/hwmon/hwmon0/temp1_input': '45000',
     });
-    const result = await createWorkspaceMonitor({ ...options, run: async (file) => { started ||= file === POWERSHELL; return null; } })();
+    const result = await createWorkspaceMonitor({ ...options, run: async (file) => { started ||= file === POWERSHELL; return file === POWERSHELL ? LHM : null; } })();
     assert.deepEqual(result.temperatures.map((s) => [s.name, s.celsius]), [['CPU', 45]], osrelease);
-    assert.equal(started, false, osrelease);
+    // Under WSL, PowerShell still reads Windows' memory.
+    assert.equal(started, wsl, osrelease);
+    assert.equal(result.windowsMemory?.usedPct ?? null, wsl ? 75 : null, osrelease);
   }
   let started = false;
   const plain = await fixture(t, { 'proc/sys/kernel/osrelease': '6.8.0-45-generic' });
-  assert.deepEqual((await createWorkspaceMonitor({ ...plain, run: async (file) => { started ||= file === POWERSHELL; return null; } })()).temperatures, []);
+  const result = await createWorkspaceMonitor({ ...plain, run: async (file) => { started ||= file === POWERSHELL; return null; } })();
+  assert.deepEqual([result.temperatures, result.windowsMemory], [[], null]);
   assert.equal(started, false);
 });
 

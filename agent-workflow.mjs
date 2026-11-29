@@ -45,7 +45,7 @@ function agentCommand(argv) {
 
 export function createAgentWorkflowMonitor({ procRoot = '/proc', run, now = Date.now,
   workflowHome = process.env.AGENT_HOME || path.join(os.homedir(), '.agent-workflow'),
-  repoRoot = path.join(os.homedir(), 'Desktop/Grind/build-workflow'),
+  repoRoot = process.env.BUILD_WORKFLOW_DIR || path.join(os.homedir(), 'Desktop/Grind/build-workflow'),
   t3Worktrees = path.join(os.homedir(), '.t3/worktrees/build-workflow'), uid = process.getuid?.() ?? 1000,
 } = {}) {
   let known = new Map();
