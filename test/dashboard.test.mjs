@@ -232,7 +232,7 @@ const quotasOf = (...accounts) => ({ generatedAt: NOW, accounts });
 const cardsOf = (html) => html.split('<article class="card">').slice(1);
 const winsOf = (html) => html.split('class="win"').slice(1);
 const tableRowsOf = (html) => html.split('<tr>').slice(2);
-const TAGS = 'div|span|article|header|code|table|thead|tbody|tr|th|td|br';
+const TAGS = 'div|span|article|header|code|table|thead|tbody|tr|th|td|br|svg|defs|mask|filter|feGaussianBlur|g|path';
 
 // Rendered output never shows a broken value, and every `<` opens one of the page's own tags.
 function assertClean(text) {
@@ -258,7 +258,7 @@ test('Antigravity renders grouped quotas and unknown reset cadence in cards, tab
     win('Claude & GPT (shared) · Weekly', 80, 302_400, WEEK),
     { id: 'legacy', label: 'Gemini · Reported quota', usedPct: 10, resetsAt: null, windowSec: null, resetUnknown: true },
   ], { provider: 'antigravity', name: 'Antigravity', plan: null, sources: ['T3 Code'] })));
-  assert.ok(page.cards.includes('mono antigravity') && page.cards.includes('✦'));
+  assert.ok(page.cards.includes('mono antigravity') && page.cards.includes('<g mask="url(#ag-0-arch)">'));
   assert.ok(page.cards.includes('Read from T3 Code'));
   assert.ok(page.cards.includes('Claude &amp; GPT (shared) · Weekly'));
   assert.ok(page.element('glance-capacity').innerHTML.includes('Antigravity'));
@@ -267,6 +267,22 @@ test('Antigravity renders grouped quotas and unknown reset cadence in cards, tab
     assert.ok(!output.includes('resets with billing cycle'));
   }
   assert.ok(!winsOf(page.cards)[2].includes('class="pace"'));
+});
+
+test('Each card shows its provider logo, and two Antigravity cards keep their SVG ids apart', async () => {
+  const antigravity = { provider: 'antigravity', name: 'Antigravity', plan: null };
+  const page = await renderQuotas(quotasOf(
+    account('claude:a', [win('5-hour', 20, 9000)]),
+    account('openai:b', [win('5-hour', 20, 9000)], { provider: 'openai', name: 'ChatGPT', plan: 'Plus' }),
+    account('antigravity:c', [win('Gemini · 5-hour', 20, 9000)], antigravity),
+    account('antigravity:d', [win('Gemini · 5-hour', 20, 9000)], antigravity),
+  ));
+  const logos = cardsOf(page.cards).map((card) => card.match(/<div class="mono (\w+)" aria-hidden="true"><svg viewBox="0 0 24 24"/)?.[1]);
+  assert.deepEqual(logos, ['claude', 'openai', 'antigravity', 'antigravity']);
+  for (const glyph of ['✳', '◎', '✦']) assert.ok(!page.cards.includes(glyph));
+  const ids = [...page.cards.matchAll(/ id="(ag-[^"]+)"/g)].map((m) => m[1]);
+  assert.equal(ids.length, 24);
+  assert.equal(new Set(ids).size, ids.length);
 });
 
 test('quota cards project the pace, warn before running out, and place the time-left tick', async () => {
