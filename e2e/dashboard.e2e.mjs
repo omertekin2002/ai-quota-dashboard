@@ -779,18 +779,31 @@ test('Weekly reserve: change it with the keyboard and see where the pump now sto
   const status = page.locator('#reserve-status');
   await expect(input).toHaveValue('20');
   await expect(status).toContainText('The pump stops at 80% of the Claude weekly limit');
+  // 40% used with 3d left (4d elapsed) projects to 70% < 80% budget -> can start now.
+  await expect(status).toContainText('new plans can start now');
   await expect(page.locator('label[for="weekly-reserve"]')).toBeVisible();
   await expectNoSideScroll(page);
 
+  // Typing a higher reserve previews when new plans can start before saving.
+  await input.fill('50');
+  await expect(status).toContainText('At 50% (unsaved · saved is 20%): The pump stops at 50% of the Claude weekly limit');
+  await expect(status).toContainText('new plans can start in');
+  await expectNoSideScroll(page);
+  await input.fill('70');
+  await expect(status).toContainText('At 70% (unsaved · saved is 20%): The pump stops at 30% of the Claude weekly limit');
+  await expect(status).toContainText('waiting for the reset in');
+  expect(dash.calls.agentctl.filter((a) => a[0] === 'set')).toEqual([]);
+
   await input.fill('150');
   await input.press('Enter');
-  await expect(status).toContainText('Enter a whole number from 0 to 100');
+  await expect(status).toContainText('Enter a whole number from -1000 to 100');
   expect(dash.calls.agentctl.filter((a) => a[0] === 'set')).toEqual([]);
 
   await input.fill('10');
   await input.press('Enter');
   await expect(status).toContainText('Saved: 10% reserved');
   await expect(status).toContainText('The pump stops at 90%');
+  await expect(status).toContainText('new plans can start now');
   expect(dash.calls.agentctl.filter((a) => a[0] === 'set')).toEqual([['set', 'reservePct', '10']]);
 
   await dash.reload();

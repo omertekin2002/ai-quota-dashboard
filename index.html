@@ -653,7 +653,7 @@
   }
   .pipeline-settings input:disabled { opacity: 0.5; cursor: not-allowed; background: var(--muted); }
   .pipeline-settings button { min-height: 30px; padding: 4px 11px; font-size: 12.5px; }
-  .pipeline-settings .settings-status { color: var(--muted-foreground); font-size: 12px; }
+  .pipeline-settings .settings-status { color: var(--muted-foreground); font-size: 12px; flex: 1 1 18rem; min-width: 0; }
   .pipeline-settings .settings-status.healthy { color: var(--healthy-ink); }
   .pipeline-settings .settings-status.warning { color: var(--warning-ink); }
   .settings-more {
@@ -996,6 +996,11 @@
     if (t.toDateString() === now.toDateString()) return time;
     if (ms - now < 6 * 86400e3) return `${t.toLocaleDateString([], { weekday: 'short' })} ${time}`;
     return t.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  }
+  // Like fmtClock, but keeps the time of day even 6+ days out (e.g. a weekly reset or pace start just after reset).
+  function fmtAt(ms, now = Date.now()) {
+    const base = fmtClock(ms);
+    return ms - now >= 6 * 86400e3 ? `${base} ${new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : base;
   }
   const fmtFull = (ms) => new Date(ms).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   function fmtWindow(sec) {
@@ -1665,8 +1670,46 @@
     const w = a?.windows?.find((x) => x.id === 'seven_day');
     if (!a) return { unusable: 'there’s no Claude reading' };
     if (a.fetchedAt && Date.now() - a.fetchedAt > pumpMaxStaleMs()) return { unusable: `the Claude reading is from ${ago(a.fetchedAt)}` };
-    if (typeof w?.usedPct !== 'number' || !w.resetsAt || !w.windowSec) return { unusable: 'there’s no Claude weekly reading' };
+    if (!Number.isFinite(w?.usedPct) || !Number.isFinite(w?.resetsAt) || !(w?.windowSec > 0)) return { unusable: 'there’s no Claude weekly reading' };
     return w.resetsAt <= Date.now() ? null : { w }; // past its reset: wait for the next reading
+  }
+  // Matches build-workflow's projectWeek() in src/quota.ts: new improvement plans wait while the week-average
+  // projection is at or above budget (100 - reservePct). Assuming Claude weekly usage stays at w.usedPct, returns
+  // the current projection and the timestamp when projectedPct drops below budget (null when already below).
+  function weekPlanStart(w, budget, now) {
+    const HOUR = 3_600_000;
+    const windowHours = w.windowSec / 3600;
+    const hoursLeft = Math.max(0, (w.resetsAt - now) / HOUR);
+    const rate = w.usedPct / Math.max(1, windowHours - hoursLeft);
+    const projectedPct = w.usedPct + rate * hoursLeft;
+    if (projectedPct < budget) return { projectedPct, startAt: null };
+    const weekStart = w.resetsAt - w.windowSec * 1000;
+    // After the first hour, projectedPct = used * windowHours / elapsed; before it, used * (1 + windowHours - elapsed).
+    // Both branches meet continuously at used * windowHours === budget.
+    const neededElapsed = w.usedPct * windowHours >= budget
+      ? windowHours * (w.usedPct / budget)
+      : 1 + windowHours - budget / w.usedPct;
+    const startAt = weekStart + neededElapsed * HOUR;
+    return { projectedPct, startAt: startAt > now ? startAt : null };
+  }
+  function describeReserve(value) {
+    // A negative reserve is a budget over 100%: the pump plans for it, and only the weekly limit itself stops it.
+    const budget = 100 - value, stop = Math.min(budget, 100), now = Date.now();
+    const week = data ? claudeWeek() : null, w = week?.w;
+    const head = stop <= 0 ? 'The pump launches nothing while all of the week is reserved'
+      : budget > 100 ? `The pump plans for ${budget}% of the Claude weekly limit, so only the limit itself stops it`
+      : `The pump stops at ${stop}% of the Claude weekly limit`;
+    if (week?.unusable) return `${head} · ${week.unusable}, so it runs at most one worker on filed issues whatever the reserve`;
+    if (!w || stop <= 0) return head;
+    if (w.usedPct >= stop) {
+      return `${head} · ${w.usedPct}% used, so it’s waiting for the reset in ${fmtDur((w.resetsAt - now) / 1000)} (${fmtAt(w.resetsAt, now)})`;
+    }
+    const { projectedPct, startAt } = weekPlanStart(w, budget, now);
+    const used = w.usedPct > 0 ? `${w.usedPct}% used (on pace for ${Math.round(projectedPct)}%)` : `${w.usedPct}% used`;
+    if (startAt != null) {
+      return `${head} · ${used} · new plans can start in ${fmtDur((startAt - now) / 1000)} (${fmtAt(startAt, now)}) if usage stays here`;
+    }
+    return `${head} · ${used} · new plans can start now`;
   }
   // One form per setting; each keeps what's typed and its own save message.
   const SETTING_FORMS = [
@@ -1683,18 +1726,8 @@
     },
     {
       name: 'reservePct', form: 'reserve-form', input: 'weekly-reserve', save: 'reserve-save', status: 'reserve-status',
-      usage(s) {
-        // A negative reserve is a budget over 100%: the pump plans for it, and only the weekly limit itself stops it.
-        const budget = 100 - s.value, stop = Math.min(budget, 100), week = data ? claudeWeek() : null, w = week?.w;
-        const head = stop <= 0 ? 'The pump launches nothing while all of the week is reserved'
-          : budget > 100 ? `The pump plans for ${budget}% of the Claude weekly limit, so only the limit itself stops it`
-          : `The pump stops at ${stop}% of the Claude weekly limit`;
-        if (week?.unusable) return `${head} · ${week.unusable}, so it runs at most one worker on filed issues whatever the reserve`;
-        if (!w || stop <= 0) return head;
-        return w.usedPct >= stop
-          ? `${head} · ${w.usedPct}% used, so it’s waiting${w.resetsAt ? ` for the reset at ${fmtClock(w.resetsAt)}` : ''}`
-          : `${head} · ${w.usedPct}% used`;
-      },
+      usage: (s) => describeReserve(s.value),
+      preview: (v, s) => `At ${v}% (unsaved · saved is ${s.value}%): ${describeReserve(v)}`,
       saved: (v) => (v < 0 ? `Saved: ${v}%, so the pump plans for ${100 - v}% of the week, from its next run` : `Saved: ${v}% reserved, from the pump’s next run`),
     },
     // Worker and quota limits: agentctl's own description of each, so the two can't disagree.
@@ -1703,16 +1736,25 @@
       usage: (s) => `${String(s.describe || '').replace(/^./, (c) => c.toUpperCase())} (${s.min}–${s.max})`,
       saved: (v) => `Saved: ${v}, from the pump’s next run`,
     })),
-  ].map((f) => ({ ...f, dirty: false, message: null })); // dirty: a number is typed but not saved; message: after a save, until the next edit
+  ].map((f) => ({ ...f, dirty: false, saving: false, message: null })); // dirty: a number is typed but not saved; message: after a save, until the next edit
 
+  function parseSettingInput(input) {
+    const raw = String(input.value ?? '').trim();
+    if (raw === '') return NaN;
+    const n = Number(raw);
+    return n === 0 ? 0 : n;
+  }
   function renderPipelineSettings({ resetInput = null } = {}) {
+    if (pipelineDisabled) return;
     for (const f of SETTING_FORMS) {
       const s = pipelineSettings?.settings?.[f.name], input = $(f.input), status = $(f.status);
-      input.disabled = $(f.save).disabled = !s;
+      input.disabled = $(f.save).disabled = !s || f.saving;
       if (!s) {
-        status.className = `settings-status${pipelineSettings !== null ? ' warning' : ''}`;
-        status.textContent = pipelineSettings === false ? 'Couldn’t read the pipeline settings. Retrying every minute.'
+        const cls = `settings-status${pipelineSettings !== null ? ' warning' : ''}`;
+        const text = pipelineSettings === false ? 'Couldn’t read the pipeline settings. Retrying every minute.'
           : pipelineSettings ? 'This setting needs a newer build-workflow (agentctl).' : 'Loading…';
+        if (status.className !== cls) status.className = cls;
+        if (status.textContent !== text) status.textContent = text;
         continue;
       }
       input.min = s.min;
@@ -1722,10 +1764,15 @@
         input.value = s.value;
         f.dirty = false;
       }
-      const usage = f.usage(s);
-      const source = s.overridden ? ` · config.json says ${s.configValue}` : '';
-      status.className = `settings-status ${f.message?.level || ''}`;
-      status.textContent = f.message ? `${f.message.text} · ${usage}` : `${usage}${source}`;
+      const parsed = parseSettingInput(input);
+      const draft = f.dirty && !f.message && Number.isInteger(parsed) && parsed >= s.min && parsed <= s.max && parsed !== s.value ? parsed : null;
+      const previewing = Boolean(f.preview && draft != null);
+      const usage = previewing ? f.preview(draft, s) : f.usage(s);
+      const source = !previewing && s.overridden ? ` · config.json says ${s.configValue}` : '';
+      const cls = `settings-status ${f.message?.level || ''}`;
+      const text = f.message ? `${f.message.text} · ${usage}` : `${usage}${source}`;
+      if (status.className !== cls) status.className = cls;
+      if (status.textContent !== text) status.textContent = text;
     }
   }
   async function loadPipelineSettings() {
@@ -1749,12 +1796,13 @@
     $(f.form).onsubmit = async (e) => {
       e.preventDefault();
       const s = pipelineSettings?.settings?.[f.name];
-      if (!s) return;
-      const value = input.value.trim() === '' ? NaN : Number(input.value);
+      if (!s || f.saving) return;
+      const value = parseSettingInput(input);
       if (!Number.isInteger(value) || value < s.min || value > s.max) {
         f.message = { text: `Enter a whole number from ${s.min} to ${s.max}`, level: 'warning' };
         return renderPipelineSettings();
       }
+      f.saving = true;
       $(f.save).disabled = input.disabled = true;
       try {
         const res = await fetch('/api/pipeline/settings', {
@@ -1763,9 +1811,11 @@
         const body = await res.json().catch(() => null);
         if (!res.ok) throw new Error(body?.error || `HTTP ${res.status}`);
         pipelineSettings = body;
+        f.saving = false;
         f.message = { text: f.saved(value), level: 'healthy' };
         renderPipelineSettings({ resetInput: f.name });
       } catch (err) {
+        f.saving = false;
         f.message = { text: `Not saved (${err.message || 'can’t reach the dashboard server'})`, level: 'warning' };
         renderPipelineSettings();
       }
@@ -2222,7 +2272,7 @@
   setInterval(() => document.visibilityState === 'visible' && loadWorkspace(), 30_000);
   setInterval(() => document.visibilityState === 'visible' && (loadPipeline(), loadPipelineSettings()), 60_000);
   setInterval(load, 120_000);
-  setInterval(() => { render(true); renderWorkspace(true); renderPipeline(); }, 15_000);
+  setInterval(() => { render(true); renderWorkspace(true); renderPipeline(); renderPipelineSettings(); }, 15_000);
 </script>
 </body>
 </html>

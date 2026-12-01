@@ -2014,7 +2014,7 @@ test('every worker and quota limit has a labelled field that agentctl describes,
 });
 
 // ---------- Weekly reserve (the share of the Claude weekly limit the pump leaves alone) ----------
-const weekQuotas = (usedPct) => quotasOf(account('claude:a', [win('Weekly', usedPct, 3 * 86400, WEEK, { id: 'seven_day' })]));
+const weekQuotas = (usedPct, toResetSec = 3 * 86400) => quotasOf(account('claude:a', [win('Weekly', usedPct, toResetSec, WEEK, { id: 'seven_day' })]));
 
 test('Weekly reserve says where the pump stops against the Claude week, saves as JSON, and refuses bad numbers', async () => {
   const posts = [];
@@ -2029,7 +2029,8 @@ test('Weekly reserve says where the pump stops against the Claude week, saves as
   const { element } = page;
   assert.equal(element('weekly-reserve').value, 20);
   assert.equal(element('weekly-reserve').disabled, false);
-  assert.equal(element('reserve-status').textContent, 'The pump stops at 80% of the Claude weekly limit · 70% used');
+  // 70% used with 3d left (4d elapsed) projects to 122.5% against an 80% budget -> pace catches up in 51h (2d 3h).
+  assert.match(element('reserve-status').textContent, /^The pump stops at 80% of the Claude weekly limit · 70% used \(on pace for 123%\) · new plans can start in 2d 3h \(.+\) if usage stays here$/);
 
   const submit = async (value) => {
     element('weekly-reserve').value = value;
@@ -2048,13 +2049,14 @@ test('Weekly reserve says where the pump stops against the Claude week, saves as
   element('plans-per-day').oninput();
   await submit('10');
   assert.deepEqual(posts, [{ reservePct: 10 }]);
-  assert.equal(element('reserve-status').textContent, 'Saved: 10% reserved, from the pump’s next run · The pump stops at 90% of the Claude weekly limit · 70% used');
+  // Against a 90% budget: needed elapsed = 168 * 70 / 90 = 130.67h -> 34.67h (1d 10h) from now.
+  assert.match(element('reserve-status').textContent, /^Saved: 10% reserved, from the pump’s next run · The pump stops at 90% of the Claude weekly limit · 70% used \(on pace for 123%\) · new plans can start in 1d 10h \(.+\) if usage stays here$/);
   assert.equal(element('reserve-status').className.includes('healthy'), true);
   assert.equal(element('plans-per-day').value, '9');
 
   await page.run('loadPipelineSettings()');
   element('weekly-reserve').oninput();
-  assert.equal(element('reserve-status').textContent, 'The pump stops at 90% of the Claude weekly limit · 70% used · config.json says 20');
+  assert.match(element('reserve-status').textContent, /^The pump stops at 90% of the Claude weekly limit · 70% used \(on pace for 123%\) · new plans can start in 1d 10h \(.+\) if usage stays here · config\.json says 20$/);
 
   current = settingsOf(12, 3, 12, 100);
   element('weekly-reserve').value = '100';
@@ -2079,21 +2081,156 @@ test('a negative Weekly reserve saves, and says the pump plans past the week and
   await settle();
   assert.deepEqual(posts, [{ reservePct: -250 }]);
   assert.equal(element('reserve-status').textContent,
-    'Saved: -250%, so the pump plans for 350% of the week, from its next run · The pump plans for 350% of the Claude weekly limit, so only the limit itself stops it · 70% used');
+    'Saved: -250%, so the pump plans for 350% of the week, from its next run · The pump plans for 350% of the Claude weekly limit, so only the limit itself stops it · 70% used (on pace for 123%) · new plans can start now');
   await page.run('loadPipelineSettings()');
   element('weekly-reserve').oninput();
-  assert.equal(element('reserve-status').textContent, 'The pump plans for 350% of the Claude weekly limit, so only the limit itself stops it · 70% used · config.json says 20');
+  assert.equal(element('reserve-status').textContent,
+    'The pump plans for 350% of the Claude weekly limit, so only the limit itself stops it · 70% used (on pace for 123%) · new plans can start now · config.json says 20');
   // At the weekly limit it waits for the reset, as with any reserve.
   const full = await glancePage({ quotas: weekQuotas(100), settings: settingsOf(12, 3, 12, -250) });
-  assert.match(full.element('reserve-status').textContent, /^The pump plans for 350% of the Claude weekly limit, so only the limit itself stops it · 100% used, so it’s waiting for the reset at .+ · config\.json says 20$/);
-  // 0 is still "the whole week", not a budget over it.
+  assert.match(full.element('reserve-status').textContent, /^The pump plans for 350% of the Claude weekly limit, so only the limit itself stops it · 100% used, so it’s waiting for the reset in 3d \(.+\) · config\.json says 20$/);
+  // 0 is still "the whole week", not a budget over it; against 100% budget, 168 * 0.7 - 96 = 21.6h (21h 36m).
   const zero = await glancePage({ quotas: weekQuotas(70), settings: settingsOf(12, 3, 12, 0) });
-  assert.match(zero.element('reserve-status').textContent, /^The pump stops at 100% of the Claude weekly limit · 70% used/);
+  assert.match(zero.element('reserve-status').textContent, /^The pump stops at 100% of the Claude weekly limit · 70% used \(on pace for 123%\) · new plans can start in 21h 36m \(.+\) if usage stays here/);
+});
+
+test('Weekly reserve shows when new plans can start across pacing states, first-hour math, and exact boundaries', async () => {
+  const HOUR = 3600;
+  // Mirrors build-workflow's projectWeek(): returns true when projectedPct < budget.
+  const planAllowedAt = (w, budget, tMs) => {
+    const hoursLeft = Math.max(0, (w.resetsAt - tMs) / 3_600_000);
+    const rate = w.usedPct / Math.max(1, w.windowSec / 3600 - hoursLeft);
+    return w.usedPct + rate * hoursLeft < budget;
+  };
+
+  // Already on pace: 40% used with 3d left projects to 70% < 80% budget -> can start now.
+  const onPace = await glancePage({ quotas: weekQuotas(40), settings: settingsOf(12, 3, 12, 20) });
+  assert.equal(onPace.element('reserve-status').textContent, 'The pump stops at 80% of the Claude weekly limit · 40% used (on pace for 70%) · new plans can start now');
+
+  // Fresh week (0% used): omits redundant "on pace for 0%" and says new plans can start now.
+  const unused = await glancePage({ quotas: weekQuotas(0, WEEK - 300), settings: settingsOf(12, 3, 12, 20) });
+  assert.equal(unused.element('reserve-status').textContent, 'The pump stops at 80% of the Claude weekly limit · 0% used · new plans can start now');
+
+  // Exact boundary (50% used, 84h left -> projectedPct === 100 === budget): passes 1ms later, so ready now.
+  const tie = await glancePage({ quotas: weekQuotas(50, 84 * HOUR), settings: settingsOf(12, 3, 12, 0) });
+  assert.equal(tie.element('reserve-status').textContent, 'The pump stops at 100% of the Claude weekly limit · 50% used (on pace for 100%) · new plans can start now · config.json says 20');
+
+  // Negative reserve still over budget: 63% used, 97h left (71h elapsed), reserve -20 (budget 120%) -> 17h 12m wait.
+  const negWait = await glancePage({ quotas: weekQuotas(63, 97 * HOUR), settings: settingsOf(12, 3, 12, -20) });
+  assert.match(negWait.element('reserve-status').textContent, /^The pump plans for 120% of the Claude weekly limit, so only the limit itself stops it · 63% used \(on pace for 149%\) · new plans can start in 17h 12m \(.+\) if usage stays here · config\.json says 20$/);
+
+  // First hour of the week: 5% used after 15m (used * 168 >= budget -> 10.5h elapsed -> 10h 15m wait).
+  const earlyHigh = await glancePage({ quotas: weekQuotas(5, WEEK - 15 * 60), settings: settingsOf(12, 3, 12, 20) });
+  assert.match(earlyHigh.element('reserve-status').textContent, /new plans can start in 10h 15m \(.+\) if usage stays here$/);
+
+  // Verify weekPlanStart agrees with build-workflow's projectWeek() on both sides of startAt across branches.
+  const cases = [
+    { usedPct: 63, toResetSec: 97 * HOUR, budget: 100 }, // standard mid-week
+    { usedPct: 63, toResetSec: 97 * HOUR, budget: 120 }, // negative reserve, still over budget
+    { usedPct: 5, toResetSec: WEEK - 15 * 60, budget: 80 }, // first hour, neededElapsed >= 1h
+    { usedPct: 1, toResetSec: WEEK - 12 * 60, budget: 168.5 }, // first hour, neededElapsed < 1h (0.5h elapsed -> 18m wait)
+    { usedPct: 1, toResetSec: WEEK - 12 * 60, budget: 168 }, // exact boundary between first-hour and post-first-hour branches
+  ];
+  for (const c of cases) {
+    const w = { usedPct: c.usedPct, resetsAt: NOW + c.toResetSec * 1000, windowSec: WEEK };
+    const { startAt } = onPace.run(`weekPlanStart(${JSON.stringify(w)}, ${c.budget}, ${NOW})`);
+    assert.ok(startAt > NOW && startAt < w.resetsAt, JSON.stringify(c));
+    assert.equal(planAllowedAt(w, c.budget, startAt - 1000), false, `1s before startAt: ${JSON.stringify(c)}`);
+    assert.equal(planAllowedAt(w, c.budget, startAt + 1000), true, `1s after startAt: ${JSON.stringify(c)}`);
+  }
+
+  // 6+ days away still includes a clock time (unlike bare fmtClock, which drops it at 6+ days).
+  const farReset = NOW + (WEEK - HOUR) * 1000;
+  const far = await glancePage({ quotas: weekQuotas(95, WEEK - HOUR), settings: settingsOf(12, 3, 12, 20) });
+  const farAt = far.run(`fmtAt(${farReset}, ${NOW})`);
+  const farClock = far.run(`fmtClock(${farReset})`);
+  assert.ok(farAt.startsWith(`${farClock} `) && farAt.length > farClock.length + 1);
+  assert.ok(far.element('reserve-status').textContent.includes(`waiting for the reset in 6d 23h (${farAt})`));
+});
+
+test('Weekly reserve live-previews an unsaved value as you type without saving it', async () => {
+  const posts = [];
+  let resolvePost;
+  let failPost = false;
+  const page = await glancePage({
+    quotas: weekQuotas(63, 97 * 3600), // 71h elapsed -> projected 149%
+    settings: settingsOf(12, 3, 12, 0),
+    respond: (url, init) => {
+      if (url === '/api/pipeline/settings' && init?.method === 'POST') {
+        const body = JSON.parse(init.body);
+        posts.push(body);
+        if (failPost) return { ok: false, status: 500, json: async () => ({ error: 'internal error' }) };
+        return new Promise((r) => {
+          resolvePost = () => r({ ok: true, status: 200, json: async () => settingsOf(12, 3, 12, body.reservePct) });
+        });
+      }
+    },
+  });
+  const { element } = page;
+  assert.match(element('reserve-status').textContent, /^The pump stops at 100% of the Claude weekly limit · 63% used \(on pace for 149%\) · new plans can start in 1d 10h \(.+\) if usage stays here · config\.json says 20$/);
+
+  // Typing -20 previews the shorter wait immediately without sending a POST.
+  element('weekly-reserve').value = '-20';
+  element('weekly-reserve').oninput();
+  assert.equal(posts.length, 0);
+  assert.match(element('reserve-status').textContent, /^At -20% \(unsaved · saved is 0%\): The pump plans for 120% of the Claude weekly limit, so only the limit itself stops it · 63% used \(on pace for 149%\) · new plans can start in 17h 12m \(.+\) if usage stays here$/);
+
+  // Typing -50 flips to starting now.
+  element('weekly-reserve').value = '-50';
+  element('weekly-reserve').oninput();
+  assert.equal(element('reserve-status').textContent,
+    'At -50% (unsaved · saved is 0%): The pump plans for 150% of the Claude weekly limit, so only the limit itself stops it · 63% used (on pace for 149%) · new plans can start now');
+
+  // Typing 40 (stop 60% <= 63% used) previews waiting for the reset; 100 previews launching nothing.
+  element('weekly-reserve').value = '40';
+  element('weekly-reserve').oninput();
+  assert.match(element('reserve-status').textContent, /^At 40% \(unsaved · saved is 0%\): The pump stops at 60% of the Claude weekly limit · 63% used, so it’s waiting for the reset in 4d 1h \(.+\)$/);
+  element('weekly-reserve').value = '100';
+  element('weekly-reserve').oninput();
+  assert.equal(element('reserve-status').textContent, 'At 100% (unsaved · saved is 0%): The pump launches nothing while all of the week is reserved');
+
+  // Partial or out-of-range typing falls back cleanly to the saved value.
+  for (const draft of ['', '-', '12.5', '150', '-1001']) {
+    element('weekly-reserve').value = draft;
+    element('weekly-reserve').oninput();
+    assert.match(element('reserve-status').textContent, /^The pump stops at 100% of the Claude weekly limit · 63% used .* · config\.json says 20$/, draft);
+  }
+
+  // Typing back the saved value removes the unsaved prefix; -0 normalizes to 0.
+  element('weekly-reserve').value = '-0';
+  element('weekly-reserve').oninput();
+  assert.match(element('reserve-status').textContent, /^The pump stops at 100% of the Claude weekly limit · .* · config\.json says 20$/);
+
+  // A failed POST shows the error alongside the saved value, not the unsaved preview, while keeping the typed value.
+  failPost = true;
+  element('weekly-reserve').value = '-50';
+  element('weekly-reserve').oninput();
+  await element('reserve-form').onsubmit({ preventDefault() {} });
+  await settle();
+  assert.match(element('reserve-status').textContent, /^Not saved \(internal error\) · The pump stops at 100% of the Claude weekly limit · 63% used \(on pace for 149%\) · new plans can start in 1d 10h/);
+  assert.equal(element('weekly-reserve').value, '-50');
+  failPost = false;
+
+  // A 15-second tick while saving keeps the input disabled and never re-enables it mid-POST.
+  element('weekly-reserve').value = '-50';
+  element('weekly-reserve').oninput();
+  const pending = element('reserve-form').onsubmit({ preventDefault() {} });
+  assert.equal(element('weekly-reserve').disabled, true);
+  assert.equal(element('reserve-save').disabled, true);
+  page.tick();
+  assert.equal(element('weekly-reserve').disabled, true);
+  assert.equal(element('reserve-save').disabled, true);
+  resolvePost();
+  await pending;
+  await settle();
+  assert.equal(element('weekly-reserve').disabled, false);
+  assert.equal(element('reserve-status').textContent,
+    'Saved: -50%, so the pump plans for 150% of the week, from its next run · The pump plans for 150% of the Claude weekly limit, so only the limit itself stops it · 63% used (on pace for 149%) · new plans can start now');
 });
 
 test('Weekly reserve says the pump is waiting for the reset once Claude weekly use reaches its stop point', async () => {
   const page = await glancePage({ quotas: weekQuotas(81), settings: settingsOf() });
-  assert.match(page.element('reserve-status').textContent, /^The pump stops at 80% of the Claude weekly limit · 81% used, so it’s waiting for the reset at .+$/);
+  assert.match(page.element('reserve-status').textContent, /^The pump stops at 80% of the Claude weekly limit · 81% used, so it’s waiting for the reset in 3d \(.+\)$/);
   // Without a Claude weekly reading it still names the stop point.
   const none = await glancePage({ quotas: quotasOf(), settings: settingsOf() });
   assert.equal(none.element('reserve-status').textContent, 'The pump stops at 80% of the Claude weekly limit · there’s no Claude reading, so it runs at most one worker on filed issues whatever the reserve');
@@ -2108,7 +2245,7 @@ test('Weekly reserve says the pump is waiting for the reset once Claude weekly u
   const lenient = settingsOf();
   lenient.settings.maxStaleMinutes = LIMIT(240, 120, 10, 1440, 'stale');
   const usable = await glancePage({ quotas: old, settings: lenient });
-  assert.match(usable.element('reserve-status').textContent, /^The pump stops at 80% of the Claude weekly limit · 85% used, so it’s waiting/);
+  assert.match(usable.element('reserve-status').textContent, /^The pump stops at 80% of the Claude weekly limit · 85% used, so it’s waiting for the reset in 3d \(.+\)$/);
   const noWeek = await glancePage({ quotas: quotasOf(account('claude:a', [win('5-hour', 20, 9000)])), settings: settingsOf() });
   assert.match(noWeek.element('reserve-status').textContent, /there’s no Claude weekly reading/);
 });
