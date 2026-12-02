@@ -14,12 +14,12 @@ const UPDATE = path.join(ROOT, 'deploy', 'update.sh');
 const INSTALL = path.join(ROOT, 'deploy', 'install.sh');
 const run = promisify(execFile);
 
-// update.sh is for hp-laptop: it needs util-linux `flock` and GNU `timeout`,
-// which e.g. macOS lacks. Skip its tests there rather than fail them.
+// update.sh is for hp-laptop: it needs util-linux `flock`, GNU `timeout` and
+// `curl`, which e.g. macOS may lack. Skip its tests there rather than fail them.
 const hasCommand = (cmd) => {
   try { execFileSync('sh', ['-c', `command -v ${cmd}`], { stdio: 'ignore' }); return true; } catch { return false; }
 };
-const missing = ['flock', 'timeout'].filter((cmd) => !hasCommand(cmd));
+const missing = ['flock', 'timeout', 'curl'].filter((cmd) => !hasCommand(cmd));
 const updaterTest = (name, fn) =>
   test(name, { skip: process.platform !== 'linux' ? 'update.sh targets Linux' : missing.length ? `needs ${missing.join(', ')}` : false }, fn);
 
@@ -36,8 +36,10 @@ function git(cwd, ...args) {
 }
 
 // A bare "origin" with main = README + .gitignore, a clone of it as the
-// dashboard checkout, a second clone to push new commits from, and a fake
-// `systemctl` on PATH that appends its arguments to a log.
+// dashboard checkout, a second clone to push new commits from, a fake
+// `systemctl` on PATH that appends its arguments to a log, and a file standing
+// in for the dashboard's /api/version (absent until dashboardRuns writes it, so
+// no test ever asks the real dashboard).
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aqd-deploy-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -62,6 +64,7 @@ function fixture(t) {
     dir, origin, seed, work, bin,
     lock: path.join(dir, 'update.lock'),
     failFlag: path.join(dir, 'systemctl.fail'),
+    version: path.join(dir, 'version.json'),
     head: (repo = work) => git(repo, 'rev-parse', 'HEAD'),
     calls: () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').split('\n').filter(Boolean) : []),
     // Pushes a new commit to origin/main and returns its SHA.
@@ -72,6 +75,10 @@ function fixture(t) {
       git(seed, 'push', '--quiet', 'origin', 'main');
       return f.head(seed);
     },
+    // Has the fake dashboard report that it runs `sha`, the way version.mjs does.
+    dashboardRuns(sha) {
+      fs.writeFileSync(f.version, JSON.stringify({ commit: sha.slice(0, 7), diskCommit: f.head().slice(0, 7), restartNeeded: false }));
+    },
     // Runs update.sh against the checkout; resolves with { code, stdout, stderr }.
     update(env = {}) {
       return run('bash', [UPDATE], {
@@ -80,6 +87,7 @@ function fixture(t) {
           PATH: `${bin}${path.delimiter}${process.env.PATH}`,
           FAKE_SYSTEMCTL_LOG: calls, FAKE_SYSTEMCTL_FAIL: f.failFlag,
           AQD_UPDATE_REPO: work, AQD_UPDATE_LOCK: f.lock, AQD_UPDATE_FETCH_TIMEOUT: '10',
+          AQD_UPDATE_VERSION_URL: `file://${f.version}`,
           ...env,
         },
         timeout: 30_000,
@@ -123,15 +131,50 @@ updaterTest('origin/main ahead: fast-forwards and restarts the service exactly o
   assert.equal(fs.existsSync(`${f.lock}.restart-pending`), false);
 });
 
-updaterTest('already at origin/main: exits 0 without calling systemctl', async (t) => {
+updaterTest('already at origin/main and the dashboard runs it: exits 0 without calling systemctl', async (t) => {
   const f = fixture(t);
   const before = f.head();
+  f.dashboardRuns(before);
   const r = await f.update();
   assert.equal(r.code, 0, r.stderr);
   assert.equal(f.head(), before);
   assert.deepEqual(f.calls(), []);
-  assert.match(r.stdout, /nothing to do/);
+  assert.match(r.stdout, /which the dashboard runs; nothing to do/);
 });
+
+// A commit made and pushed from the checkout itself moves HEAD without update.sh.
+updaterTest('already at origin/main but the dashboard runs an older commit: restarts it once', async (t) => {
+  const f = fixture(t);
+  const old = f.head(), target = f.advanceOrigin();
+  git(f.work, 'pull', '--quiet', '--ff-only');
+  f.dashboardRuns(old);
+  const r = await f.update();
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(f.head(), target);
+  assert.deepEqual(f.calls(), ['--user restart ai-quota-dashboard.service']);
+  assert.match(r.stdout, new RegExp(`dashboard runs ${old.slice(0, 7)}; restarting it`));
+  assert.equal(fs.existsSync(`${f.lock}.restart-pending`), false);
+
+  f.dashboardRuns(target);
+  const again = await f.update();
+  assert.equal(again.code, 0, again.stderr);
+  assert.equal(f.calls().length, 1);
+});
+
+for (const [name, setup] of [
+  ['does not answer', () => {}],
+  ['answers without a commit', (f) => fs.writeFileSync(f.version, '{"commit":null}')],
+  ['answers with something other than JSON', (f) => fs.writeFileSync(f.version, '<html>oops</html>')],
+]) {
+  updaterTest(`already at origin/main and the dashboard ${name}: exits 0 without restarting`, async (t) => {
+    const f = fixture(t);
+    setup(f);
+    const r = await f.update();
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(f.calls(), []);
+    assert.match(r.stdout, /didn't say which commit it runs, so nothing to do/);
+  });
+}
 
 updaterTest('service name and systemctl command can be overridden', async (t) => {
   const f = fixture(t);
@@ -307,6 +350,26 @@ updaterTest('a failed restart is retried by the next run', async (t) => {
   const third = await f.update();
   assert.equal(third.code, 0, third.stderr);
   assert.equal(f.calls().length, 2);
+});
+
+updaterTest('a failed restart for an older running commit is retried, even if the dashboard then stops answering', async (t) => {
+  const f = fixture(t);
+  const old = f.head();
+  f.advanceOrigin();
+  git(f.work, 'pull', '--quiet', '--ff-only');
+  f.dashboardRuns(old);
+  fs.writeFileSync(f.failFlag, '');
+  const first = await f.update();
+  assert.notEqual(first.code, 0);
+  assert.equal(fs.existsSync(`${f.lock}.restart-pending`), true);
+
+  fs.rmSync(f.failFlag);
+  fs.rmSync(f.version);
+  const second = await f.update();
+  assert.equal(second.code, 0, second.stderr);
+  assert.match(second.stdout, /last restart failed; retrying/);
+  assert.equal(f.calls().length, 2);
+  assert.equal(fs.existsSync(`${f.lock}.restart-pending`), false);
 });
 
 test('install.sh is idempotent and writes only its own files', async (t) => {

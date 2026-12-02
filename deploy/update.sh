@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Fast-forwards the dashboard checkout from origin/main and restarts the
-# dashboard service only when HEAD moved. It refuses (non-zero exit, nothing
-# changed) on any local change, on a branch other than main, or when local main
-# has commits origin/main doesn't. It never resets, rebases, stashes, checks
-# out or cleans. Run by ai-quota-dashboard-update.service; see README.
+# dashboard service when HEAD moved, or when the running dashboard reports a
+# different commit than the checkout (e.g. one committed straight in it). It
+# refuses (non-zero exit, nothing changed) on any local change, on a branch
+# other than main, or when local main has commits origin/main doesn't. It never
+# resets, rebases, stashes, checks out or cleans. Run by
+# ai-quota-dashboard-update.service; see README.
 set -euo pipefail
 
 repo=${AQD_UPDATE_REPO:-$HOME/ai-quota-dashboard}
@@ -13,6 +15,7 @@ service=${AQD_UPDATE_SERVICE:-ai-quota-dashboard.service}
 systemctl_cmd=${AQD_UPDATE_SYSTEMCTL:-systemctl}
 lock=${AQD_UPDATE_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/ai-quota-dashboard-update.lock}
 fetch_timeout=${AQD_UPDATE_FETCH_TIMEOUT:-60}
+version_url=${AQD_UPDATE_VERSION_URL:-http://127.0.0.1:7417/api/version}
 
 log() { printf 'ai-quota-dashboard-update: %s\n' "$*"; }
 refuse() { printf 'ai-quota-dashboard-update: refusing: %s\n' "$*" >&2; exit 1; }
@@ -32,6 +35,13 @@ if ! flock -n 9; then
 fi
 
 g() { git -C "$repo" "$@"; }
+
+# The short SHA the running dashboard says it started from (version.mjs), or
+# nothing when it doesn't answer or doesn't know.
+running_commit() {
+  curl -fs --noproxy '*' --max-time 5 "$version_url" 2>/dev/null \
+    | sed -n 's/.*"commit":"\([0-9a-f]\{7,\}\)".*/\1/p' || true
+}
 
 # Refuses unless the checkout is on $branch at commit $1 with nothing changed.
 check_checkout() {
@@ -53,8 +63,8 @@ target=$(g rev-parse --verify 'FETCH_HEAD^{commit}')
 # committed or edited files in the meantime.
 check_checkout "$old"
 
-# Set between the fast-forward and a successful restart, so a failed restart
-# is retried by the next run even though HEAD no longer moves.
+# Set before a restart and removed once it succeeds, so a failed restart is
+# retried by the next run even though HEAD no longer moves.
 pending=$lock.restart-pending
 
 if [[ $old != "$target" ]]; then
@@ -66,8 +76,19 @@ if [[ $old != "$target" ]]; then
 elif [[ -e $pending ]]; then
   log "already at $remote/$branch (${old:0:7}), but the last restart failed; retrying it"
 else
-  log "already at $remote/$branch (${old:0:7}); nothing to do"
-  exit 0
+  # HEAD can move without this script, e.g. a commit made and pushed from the
+  # checkout itself, so ask the dashboard which commit it runs. If it doesn't
+  # answer, leave it alone: it may have been stopped on purpose.
+  running=$(running_commit)
+  if [[ -z $running ]]; then
+    log "already at $remote/$branch (${old:0:7}); the dashboard didn't say which commit it runs, so nothing to do"
+    exit 0
+  elif [[ $old == "$running"* ]]; then
+    log "already at $remote/$branch (${old:0:7}), which the dashboard runs; nothing to do"
+    exit 0
+  fi
+  : >"$pending"
+  log "already at $remote/$branch (${old:0:7}), but the dashboard runs $running; restarting it"
 fi
 
 "$systemctl_cmd" --user restart "$service"
