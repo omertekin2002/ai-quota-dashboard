@@ -3,8 +3,9 @@ import path from 'node:path';
 import { command } from './workspace.mjs';
 
 // The agent pipeline's per-repo overview comes from `agentctl overview --json` (build-workflow), which
-// reads GitHub with one batched GraphQL call and computes "needs you" with the same code as the digest.
-// It's refreshed in the background on a fixed interval, never per page load.
+// reads GitHub with one batched GraphQL request for the repos and one for each label search, and
+// computes "needs you" with the same code as the digest. It's refreshed in the background on a fixed
+// interval, never per page load.
 const REFRESH_MS = 5 * 60_000; // background refresh
 const FORCE_MIN_MS = 60_000; // manual refresh: at most one GitHub round per minute
 const TIMEOUT_MS = 90_000;
