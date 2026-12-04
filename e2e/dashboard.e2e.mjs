@@ -4,9 +4,13 @@
 //
 // The server is createDashboardServer() with fake collectors that read `dash.state`, so no provider, agentctl or /proc
 // reading happens. Any request that isn't to the test server is aborted and fails the test.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test as base, expect } from '@playwright/test';
 import { createDashboardServer } from '../server.mjs';
 import { createPipelineSettings } from '../pipeline-settings.mjs';
+import { createCliproxyRouting } from '../cliproxy-routing.mjs';
 import { historyForApi, historySpan, incidentEpisodes, pruneEvents } from '../workspace-history.mjs';
 
 const HOUR = 3_600_000;
@@ -110,6 +114,31 @@ function pipelineOf() {
   };
 }
 
+// A fake CLIProxyAPI management API (v8) over `state.cliproxy`, recording each write in `calls.cliproxy`.
+function fakeCliproxy(state, calls) {
+  const reply = (status, body) => ({ ok: status < 300, status, json: async () => body });
+  return async (url, init = {}) => {
+    const route = new URL(url).pathname.replace('/v8/management', '');
+    const body = init.body === undefined ? undefined : JSON.parse(init.body);
+    const c = state.cliproxy;
+    if (init.headers?.Authorization !== 'Bearer e2e-management-key') return reply(401, {});
+    if (init.method !== 'GET') calls.cliproxy.push([init.method, route, body]);
+    if (route === '/config/routing') return reply(200, { strategy: c.strategy, 'session-affinity': c.affinity, 'session-affinity-ttl': '1h' });
+    if (route === '/credentials') {
+      return reply(200, { files: c.accounts.map((a) => ({
+        name: `codex-${a.email}-plus.json`, auth_index: a.id, provider: 'codex', label: a.email, email: a.email, disabled: false,
+        unavailable: !!a.restingUntil, next_retry_after: a.restingUntil ? new Date(a.restingUntil).toISOString() : undefined,
+        status_message: a.restingUntil ? JSON.stringify({ error: { type: 'usage_limit_reached' } }) : '', quota: { signals: { 'X-Codex-Plan-Type': 'plus' } },
+        ...(a.weight ? { weight: a.weight } : {}),
+      })) });
+    }
+    if (route === '/config/routing/strategy') return (c.strategy = body, reply(200, { status: 'ok' }));
+    if (route === '/config/routing/session-affinity') return (c.affinity = body, reply(200, { status: 'ok' }));
+    if (route === '/credentials/fields') return (c.accounts.find((a) => `codex-${a.email}-plus.json` === body.name).weight = body.weight, reply(200, { status: 'ok' }));
+    return reply(404, {});
+  };
+}
+
 // The same pipeline with nothing for the owner: no attention items and no decision waiting.
 function quietPipeline() {
   const p = pipelineOf();
@@ -123,8 +152,16 @@ function quietPipeline() {
 const test = base.extend({
   // A dashboard server on a free port, and helpers for the page under test.
   dash: async ({ page, context }, use) => {
-    const state = { quotas: quotasOf(), workspace: healthyWorkspace(), pipeline: pipelineOf(), failQuotas: false, maxPlansPerDay: 12, reservePct: 20, maxWorkers: 5, plansToday: 3 };
-    const calls = { quotas: [], workspace: [], pipeline: [], agentctl: [] };
+    const state = { quotas: quotasOf(), workspace: healthyWorkspace(), pipeline: pipelineOf(), failQuotas: false, maxPlansPerDay: 12, reservePct: 20, maxWorkers: 5, plansToday: 3,
+      cliproxy: { strategy: 'weighted-round-robin', affinity: true, accounts: [
+        // A long address again, and one account resting after a usage limit.
+        { id: '5f96784e7e4ea919', email: 'a-rather-long-address.for-the-phone-layout@example.com', weight: 2, restingUntil: Date.now() + HOUR },
+        { id: '4087c18bc05c19f4', email: 'second@example.com' },
+      ] } };
+    const calls = { quotas: [], workspace: [], pipeline: [], agentctl: [], cliproxy: [] };
+    // The real routing module with a fake CLIProxyAPI, so the request checks and validation run as in production.
+    const keyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dashboard-e2e-'));
+    fs.writeFileSync(path.join(keyDir, 'key'), 'e2e-management-key\n');
     const logged = [];
     const server = createDashboardServer({
       getQuotas: async (force) => {
@@ -149,6 +186,7 @@ const test = base.extend({
             } });
         },
       }),
+      routing: createCliproxyRouting({ baseUrl: 'http://cliproxy.test', keyFile: path.join(keyDir, 'key'), fetchImpl: fakeCliproxy(state, calls) }),
       log: (...args) => logged.push(args.map(String).join(' ')),
     });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -193,6 +231,7 @@ const test = base.extend({
 
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(keyDir, { recursive: true, force: true });
     expect(blocked, 'requests to anything but the test server').toEqual([]);
     expect(pageErrors, 'uncaught errors in the page').toEqual([]);
   },
@@ -838,4 +877,53 @@ test('Plans per day: another site’s page can’t change the cap through the ow
   const foreign = await page.request.post(`${dash.origin}/api/pipeline/settings`, { headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' }, data: { maxPlansPerDay: 40 } });
   expect(foreign.status()).toBe(403);
   expect(dash.calls.agentctl.filter((a) => a[0] === 'set')).toEqual([]);
+});
+
+test('ChatGPT routing: see each account’s share, preview an edit, and save a new mode and weight, without sideways scroll', async ({ page, dash }) => {
+  await dash.open();
+  const [a, b] = ['5f96784e7e4ea919', '4087c18bc05c19f4'];
+  const status = page.locator('#routing-status');
+  await expect(page.locator('#routing-meta')).toHaveText('Weighted 2:1 · conversations stay on one account');
+  await expect(page.getByLabel('Mode')).toHaveValue('weighted-round-robin');
+  await expect(page.getByLabel('Keep each conversation on one account')).toBeChecked();
+  await expect(page.locator(`#routing-weight-${a}`)).toHaveValue('2');
+  await expect(page.locator(`#routing-note-${a}`)).toHaveText(/^67% of new conversations · skipped until .+ \(usage limit reached\), so the others take its share$/);
+  await expect(page.locator(`#routing-note-${b}`)).toHaveText('33% of new conversations');
+  await expectNoSideScroll(page);
+
+  // The shares follow what's typed before anything is saved.
+  await page.locator(`#routing-weight-${b}`).fill('2');
+  await expect(page.locator(`#routing-note-${b}`)).toHaveText('50% of new conversations');
+  await expect(status).toHaveText('Not saved yet');
+  await page.locator(`#routing-weight-${b}`).fill('0');
+  await page.locator(`#routing-weight-${b}`).press('Enter');
+  await expect(status).toHaveText('Enter a whole number from 1 to 100 for second@example.com');
+  expect(dash.calls.cliproxy).toEqual([]);
+
+  await page.locator(`#routing-weight-${b}`).fill('3');
+  await page.getByLabel('Mode').selectOption('fill-first');
+  await expect(page.locator('#routing-strategy-hint')).toContainText('go to one account until it hits a limit');
+  await page.getByLabel('Keep each conversation on one account').focus();
+  await page.keyboard.press('Space');
+  await page.locator('#routing-save').click();
+  await expect(status).toHaveText('Saved · CLIProxyAPI uses it for new conversations from now on');
+  await expect(page.locator('#routing-meta')).toHaveText('Fill first · every request routed on its own');
+  expect(dash.calls.cliproxy).toEqual([
+    ['PATCH', '/credentials/fields', { name: 'codex-second@example.com-plus.json', weight: 3 }],
+    ['PUT', '/config/routing/strategy', 'fill-first'],
+    ['PUT', '/config/routing/session-affinity', false],
+  ]);
+
+  await dash.reload();
+  await expect(page.getByLabel('Mode')).toHaveValue('fill-first');
+  await expect(page.getByLabel('Keep each conversation on one account')).not.toBeChecked();
+  await expect(page.locator(`#routing-weight-${b}`)).toHaveValue('3');
+  await expectNoSideScroll(page);
+
+  // Another site's page can't change it through the owner's browser.
+  const asForm = await page.evaluate(async () => (await fetch('/api/cliproxy/routing', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'strategy=round-robin' })).status);
+  expect(asForm).toBe(415);
+  const foreign = await page.request.post(`${dash.origin}/api/cliproxy/routing`, { headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' }, data: { strategy: 'round-robin' } });
+  expect(foreign.status()).toBe(403);
+  expect(dash.calls.cliproxy).toHaveLength(3);
 });

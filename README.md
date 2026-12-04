@@ -19,7 +19,7 @@ At the top, an **At a glance** strip answers three questions before you scroll. 
 
 The strip adds no requests. It's built from the quota, pipeline and computer readings the page already loads, and it redraws whenever one of them does. When a source can't be read, only its own tile says so: "⚠ Couldn't refresh" with the age of the last reading, or "Unavailable" when there's none yet.
 
-Below the strip, the panels come in the same order as its tiles: the quota cards, then the [Agent pipeline](#agent-pipeline), then the [Workspace computer](#workspace-computer) with its Computer diagnostics. While nothing needs you, the Agent pipeline panel is a single line, and so is the computer's panel while it's healthy. A healthy page is the strip, the quota cards and two one-line panels. Each panel opens by itself when something there needs a look.
+Below the strip, the panels come in the same order as its tiles: the quota cards, then the [Agent pipeline](#agent-pipeline), then the [Workspace computer](#workspace-computer) with its Computer diagnostics. Between the quota cards and the pipeline sits [ChatGPT routing](#chatgpt-routing), which controls how CLIProxyAPI shares requests between your ChatGPT accounts. While nothing needs you, the Agent pipeline panel is a single line, and so is the computer's panel while it's healthy. A healthy page is the strip, the quota cards, the routing panel and two one-line panels. Each panel opens by itself when something there needs a look.
 
 For each account and limit window, including model-specific ones such as Claude's Fable-only weekly limit when your plan has one:
 
@@ -33,7 +33,7 @@ When Anthropic's usage API reports no 5-hour window for a Claude account (`five_
 
 Tap or click a window, or focus it and press Enter or Space, to show its exact numbers inline (left and used %, window length, share of the weekly limit, reset time, time left and reading age). Do the same again, or press Escape, to hide them. Each window opens on its own, and stays open through automatic and manual refreshes and the **Table** view, even when accounts change order. With a mouse or trackpad, hovering a window also previews the same numbers in a tooltip. The **Table** button shows everything as a table. The page updates every 2 minutes, and the tab title shows the tightest window per account.
 
-Every request the page makes has a timeout: for quotas, 30 seconds per account in the last reading plus 15 seconds, and at least 60 seconds. The server reads accounts one after another, and each can take a 15-second profile lookup plus a 15-second usage request, so this covers a slow but healthy collection. Each timeout in a row doubles the next one, up to 10 minutes, so a collection bigger than the page expects still gets through. The other timeouts are 10 seconds for the version, 12 seconds for the computer panel and 100 seconds for the pipeline. A stalled server can't leave **Refresh** stuck: after a timeout the banner says so, the last cards stay on screen and the next refresh tries again. While the last quota load has failed, no card claims **● Live**. Each shows its reading's age (◷) instead, and the line under **Quotas** says ⚠ Couldn't refresh until a load succeeds.
+Every request the page makes has a timeout: for quotas, 30 seconds per account in the last reading plus 15 seconds, and at least 60 seconds. The server reads accounts one after another, and each can take a 15-second profile lookup plus a 15-second usage request, so this covers a slow but healthy collection. Each timeout in a row doubles the next one, up to 10 minutes, so a collection bigger than the page expects still gets through. The other timeouts are 10 seconds for the version, 12 seconds for the computer panel, 100 seconds for the pipeline, and 30 seconds for the pipeline settings and ChatGPT routing. A stalled server can't leave **Refresh** stuck: after a timeout the banner says so, the last cards stay on screen and the next refresh tries again. While the last quota load has failed, no card claims **● Live**. Each shows its reading's age (◷) instead, and the line under **Quotas** says ⚠ Couldn't refresh until a load succeeds.
 
 The line under **Quotas** also shows which commit the server is running, linked on GitHub. It adds a text warning when that isn't the latest code:
 
@@ -41,6 +41,37 @@ The line under **Quotas** also shows which commit the server is running, linked 
 - **⚠ Running `<sha>`, main is at `<sha>`**: `main` on GitHub has moved on. This is checked with a read-only `git ls-remote origin refs/heads/main` at most once every 15 minutes (15-second timeout). It never fetches, pulls or writes to the checkout. If the check fails, the last known value stays.
 
 Without git or a `.git` directory, the version is unknown and the line shows nothing extra.
+
+## ChatGPT routing
+
+When your ChatGPT accounts are signed in to [CLIProxyAPI](#where-the-credentials-come-from), the **ChatGPT routing** panel controls how the proxy shares new conversations between them:
+
+- **Mode** (`routing.strategy`):
+  - **Round-robin** (`round-robin`): new conversations take turns, one per account.
+  - **Weighted** (`weighted-round-robin`): new conversations are shared out by weight, so an account with weight 2 gets twice as many as one with weight 1.
+  - **Fill first** (`fill-first`): new conversations go to one account until it hits a limit, then to the next.
+- **Keep each conversation on one account** (`routing.session-affinity`): a conversation and its subagents stay on the account that answered first, for up to the affinity TTL between requests (`routing.session-affinity-ttl`, shown in the panel). The mode then picks the account for each new conversation. When this is off, every request is routed on its own, so one conversation can move between accounts.
+- **Weight**, one per account (1–100; CLIProxyAPI's default is 1). Only Weighted mode uses it.
+
+Each account shows its share of new conversations in the chosen mode. The share counts only the accounts of the same provider that are turned on. Fill first has no fixed share. The panel also says when CLIProxyAPI is skipping an account: after a usage limit (until when, if CLIProxyAPI says), when the account is failing, when it needs signing in again, or when it's turned off. The shares update as you type, before anything is saved, and the header shows what's in use, such as "Weighted 2:1 · conversations stay on one account".
+
+Press **Save** to apply your changes. Only the changed settings are sent. CLIProxyAPI checks and stores each change itself and applies it at once, without a restart. The mode and session affinity go in its config file, and a weight goes in that account's credential file, where token renewals keep it. Conversations already bound to an account keep it until their affinity runs out. The page re-reads the routing every minute and on **Refresh**, but a reading never overwrites a change you haven't saved.
+
+### Setting it up
+
+The panel uses CLIProxyAPI's management API (`/v8/management`). That API is turned off until CLIProxyAPI has a management key. Give the proxy and the dashboard the same key:
+
+```sh
+key="cpamgmt-$(openssl rand -hex 24)"
+install -d -m 700 ~/.config/ai-quota-dashboard
+(umask 077; printf '%s\n' "$key" > ~/.config/ai-quota-dashboard/cliproxyapi-management-key)
+```
+
+Then set `management.secret-key` in CLIProxyAPI's config to the same value. CLIProxyAPI hashes a plain-text key in place when it reloads the config. Keep `management.allow-remote: false`, so the API only answers on localhost. The dashboard calls `http://127.0.0.1:8317` (change it with `CLIPROXY_URL`) and reads the key from the file above (change it with `CLIPROXY_MANAGEMENT_KEY_FILE`) on each request, so a new key works without a restart. Without a key, the panel says so and its controls stay off. While the proxy is down, or refuses the key, the panel says that and tries again every minute.
+
+`GET /api/cliproxy/routing` returns the reading. `POST /api/cliproxy/routing` with a JSON body such as `{"strategy": "weighted-round-robin", "sessionAffinity": true, "weights": {"1a2b3c4d5e6f7a8b": 2}}` changes it. Any one of the three fields is enough. The page names each account by CLIProxyAPI's `auth_index`. The server looks up the credential file name for each change, and never sends file names, paths or tokens to the page. The write has the same guards as the pipeline settings: an allowed `Origin`, a JSON content type and a 4 KB limit. Only the three modes, true or false, and whole-number weights from 1 to 100 for accounts CLIProxyAPI lists are accepted. Anything else is refused with a 400 before the proxy is called. A failed proxy call is a 502 with a short reason that carries no paths or error text from the proxy.
+
+Anyone who can open the dashboard can change the routing, so keep it tailnet-only.
 
 ## Agent pipeline
 
@@ -70,7 +101,7 @@ The top of the panel's details holds the settings the dashboard can change. Type
 
 A setting the installed build-workflow doesn't report yet leaves its field disabled, with a note saying so.
 
-The server reads the settings with `agentctl settings --json` and saves one with `agentctl set <name> <n>`. Both run per request, are local and take no GitHub calls. agentctl keeps the value in `~/.agent-workflow/settings.json`, which overrides build-workflow's `config.json`, so the repo stays clean. `GET /api/pipeline/settings` reads it; `POST /api/pipeline/settings` with a JSON body such as `{"maxPlansPerDay": 6}` or `{"reservePct": 15}` changes it. This is the dashboard's only write, so it's guarded beyond the `Host` check. The request must carry an `Origin` header naming an allowed host and a JSON content type, which a plain form on another site can't send. Only the settings above are accepted, each as a whole number in its range (the same ranges build-workflow enforces), and the body is limited to 4 KB. Anything else is refused before agentctl runs.
+The server reads the settings with `agentctl settings --json` and saves one with `agentctl set <name> <n>`. Both run per request, are local and take no GitHub calls. agentctl keeps the value in `~/.agent-workflow/settings.json`, which overrides build-workflow's `config.json`, so the repo stays clean. `GET /api/pipeline/settings` reads it; `POST /api/pipeline/settings` with a JSON body such as `{"maxPlansPerDay": 6}` or `{"reservePct": 15}` changes it. This and [ChatGPT routing](#chatgpt-routing) are the dashboard's only writes, so they're guarded beyond the `Host` check. The request must carry an `Origin` header naming an allowed host and a JSON content type, which a plain form on another site can't send. Only the settings above are accepted, each as a whole number in its range (the same ranges build-workflow enforces), and the body is limited to 4 KB. Anything else is refused before agentctl runs.
 
 Unlike the process panel below, this panel publishes GitHub issue and PR titles and job summaries. Anyone who can open it can also change these settings, including how many agents run. Keep the dashboard tailnet-only.
 
@@ -158,7 +189,7 @@ Accounts are discovered automatically. Claude/Codex accounts are grouped across 
 | ChatGPT / Codex | `~/.codex/auth.json`, CLIProxyAPI `codex-*.json` |
 | Antigravity | T3 Code profiles at `~/.t3/userdata/providers/antigravity/*/antigravity-acp/acp_token.json` (personal Google OAuth) |
 
-CLIProxyAPI is optional. The dashboard only reads its auth folder (`~/.cli-proxy-api`, the one VibeProxy uses). When the proxy is running, it keeps those tokens fresh.
+CLIProxyAPI is optional. For the quota cards, the dashboard only reads its auth folder (`~/.cli-proxy-api`, the one VibeProxy uses). When the proxy is running, it keeps those tokens fresh. The [ChatGPT routing](#chatgpt-routing) panel uses the proxy's management API instead, and only when you give the dashboard a management key.
 
 Usage numbers come from `api.anthropic.com/api/oauth/usage` and `chatgpt.com/backend-api/wham/usage`. These are the same endpoints the Claude Code and Codex apps call. They're unofficial and may change.
 
@@ -214,7 +245,7 @@ systemctl --user disable --now ai-quota-dashboard-update.timer  # pause it
 - The last successful reading is stored in `.cache/last-good.json` (written atomically, readable only by you). It holds usage numbers and emails only, no tokens. If it can't be saved, the error is logged and the live readings are still shown.
 - If an endpoint's reply has a missing or unreadable usage figure, that window shows `—` and "Usage unknown" instead of a guessed percentage.
 - The server binds to `127.0.0.1` and rejects requests whose `Host` isn't `localhost`/`127.0.0.1` or listed in `ALLOWED_HOSTS`. That stops other websites from reading it through DNS rebinding.
-- When a request fails, the reply is a generic `{"error":"internal error"}` with status 500; the real error is logged by the server only, so paths or tokens in error messages never reach the browser.
+- When a request fails, the reply is a generic `{"error":"internal error"}` with status 500; the real error is logged by the server only, so paths or tokens in error messages never reach the browser. Refused writes and failed CLIProxyAPI calls are the exception: they answer with a short message the server wrote, never error text from elsewhere.
 - Upstream calls are cached for 90 seconds, and the Claude plan lookup for 15 minutes. Pressing **Refresh** bypasses both, at most once every 15 seconds.
 - `GET /healthz` returns `{"ok":true, "commit", "startedAt", "uptimeSec", …}` with the version fields above (short SHAs and flags, no paths, remote URLs or error text). It reads cached state only, so it stays cheap and never runs a collector. `GET /api/version` returns the version fields alone. Both obey the `Host` allow-list.
 - On `SIGTERM` or `SIGINT` (e.g. `systemctl --user stop`), the server stops accepting connections, closes idle keep-alive ones, lets open requests finish and exits with code 0. If requests are still open after 4 seconds, it exits anyway. Workspace history is written to a temp file and renamed into place, so stopping mid-write never corrupts it.
@@ -227,3 +258,5 @@ systemctl --user disable --now ai-quota-dashboard-update.timer  # pause it
 | `T3_STATE_DIR` | `~/.t3/userdata` — dashboard override for discovering saved Antigravity logins |
 | `ALLOWED_HOSTS` | (empty) — comma-separated extra hostnames to accept, e.g. your Tailscale MagicDNS name |
 | `AGENTCTL` | `~/.local/bin/agentctl` — the build-workflow CLI the pipeline panel runs |
+| `CLIPROXY_URL` | `http://127.0.0.1:8317` — CLIProxyAPI, for the ChatGPT routing panel |
+| `CLIPROXY_MANAGEMENT_KEY_FILE` | `~/.config/ai-quota-dashboard/cliproxyapi-management-key` — CLIProxyAPI's management key, one line |

@@ -17,7 +17,7 @@ const pageScript = new vm.Script(html.match(/<script>([\s\S]*?)<\/script>/)[1]);
 // `media.fine` is what `matchMedia('(hover: hover) and (pointer: fine)')` answers: a mouse or trackpad.
 // `hash` is the page URL's fragment at load; `location.hash` can change later, and `fire('hashchange')` announces it.
 // `storage` is the page's `localStorage` (none by default, as in a vm), e.g. a Map-backed stub or one that throws.
-async function loadDashboard({ quotas = { generatedAt: Date.now(), accounts: [] }, workspace = { supported: false }, pipeline = {}, settings = null, version = null, now, hidden = () => false, respond, abortSignalTimeout = true, hash = '', storage } = {}) {
+async function loadDashboard({ quotas = { generatedAt: Date.now(), accounts: [] }, workspace = { supported: false }, pipeline = {}, settings = null, routing = null, version = null, now, hidden = () => false, respond, abortSignalTimeout = true, hash = '', storage } = {}) {
   const elements = new Map();
   function element(id) {
     if (!elements.has(id)) {
@@ -74,8 +74,10 @@ async function loadDashboard({ quotas = { generatedAt: Date.now(), accounts: [] 
     document,
     // `version: null` answers /api/version with a 404, like a server from before it existed.
     // `settings: null` answers /api/pipeline/settings with a 404, like a server from before it existed.
-    fetch: async (url, init) => respond?.(url, init) ?? (url.startsWith('/api/version') || url.startsWith('/api/pipeline/settings')
+    // `routing: null` answers /api/cliproxy/routing with a 404 the same way; a function answers each request.
+    fetch: async (url, init) => respond?.(url, init) ?? (url.startsWith('/api/version') || url.startsWith('/api/pipeline/settings') || url.startsWith('/api/cliproxy/routing')
       ? (url.startsWith('/api/version') ? { ok: version != null, status: version != null ? 200 : 404, json: async () => version }
+        : url.startsWith('/api/cliproxy/routing') ? { ok: routing != null, status: routing != null ? 200 : 404, json: async () => (typeof routing === 'function' ? routing(url, init) : routing) }
         : { ok: settings != null, status: settings != null ? 200 : 404, json: async () => (typeof settings === 'function' ? settings(url, init) : settings) })
       : { ok: true, json: async () => (url.startsWith('/api/quotas') ? quotas : url.startsWith('/api/workspace') ? workspace : pipeline) }),
     AbortSignal: abortSignalTimeout ? { timeout: (ms) => { const controller = new AbortController(); signals.push({ ms, controller }); return controller.signal; } } : {},
@@ -819,8 +821,8 @@ test('every page request is bounded: quotas at least 60 s, version 10 s, workspa
   const requests = [];
   const { signals } = await loadDashboard({ respond: (url, init) => { requests.push([url.split('?')[0], init?.signal]); } });
   const bounds = requests.map(([url, signal]) => [url, signals.find((s) => s.controller.signal === signal)?.ms]);
-  assert.deepEqual(Object.fromEntries(bounds), { '/api/version': 10_000, '/api/quotas': 60_000, '/api/workspace': 12_000, '/api/pipeline': 100_000, '/api/pipeline/settings': 30_000 });
-  assert.equal(bounds.length, 5);
+  assert.deepEqual(Object.fromEntries(bounds), { '/api/version': 10_000, '/api/quotas': 60_000, '/api/workspace': 12_000, '/api/pipeline': 100_000, '/api/pipeline/settings': 30_000, '/api/cliproxy/routing': 30_000 });
+  assert.equal(bounds.length, 6);
 });
 
 test('the quota timeout grows by 30 s per account in the last reading, since the server reads accounts one at a time', async () => {
@@ -985,7 +987,7 @@ test('without AbortSignal.timeout (Safari before 16) every request still gets it
   const { element, run, timers } = page;
   assert.ok(element('content').innerHTML.includes('<span class="big">70%</span>'), element('content').innerHTML);
   assert.equal(run('workspaceError || pipelineError'), false);
-  assert.deepEqual(timers.map((t) => t.ms), [10_000, 60_000, 12_000, 100_000, 30_000]); // version, quotas, workspace, pipeline, settings
+  assert.deepEqual(timers.map((t) => t.ms), [10_000, 60_000, 12_000, 100_000, 30_000, 30_000]); // version, quotas, workspace, pipeline, settings, routing
 
   hung = true;
   const clicked = element('refresh').onclick();
@@ -1409,17 +1411,17 @@ test('At a glance adds no requests: load, every timer and Refresh fetch the same
   const page = await glancePage({ respond: (url) => { urls.push(url); } });
   const fire = async (ms) => { for (const i of page.intervals.filter((x) => x.ms === ms)) i.fn(); await settle(); };
   assert.deepEqual(page.intervals.map((i) => i.ms).sort((a, b) => a - b), [15_000, 30_000, 60_000, 120_000]);
-  assert.deepEqual(urls.splice(0), ['/api/version', '/api/quotas', '/api/workspace', '/api/pipeline', '/api/pipeline/settings'], 'on load');
+  assert.deepEqual(urls.splice(0), ['/api/version', '/api/quotas', '/api/workspace', '/api/pipeline', '/api/pipeline/settings', '/api/cliproxy/routing'], 'on load');
   await fire(15_000);
   assert.deepEqual(urls.splice(0), [], 'the 15-second clock tick only re-renders');
   await fire(30_000);
   assert.deepEqual(urls.splice(0), ['/api/workspace'], '30-second timer');
   await fire(60_000);
-  assert.deepEqual(urls.splice(0), ['/api/pipeline', '/api/pipeline/settings'], '1-minute timer');
+  assert.deepEqual(urls.splice(0), ['/api/pipeline', '/api/pipeline/settings', '/api/cliproxy/routing'], '1-minute timer');
   await fire(120_000);
   assert.deepEqual(urls.splice(0), ['/api/version', '/api/quotas'], '2-minute timer');
   await page.element('refresh').onclick();
-  assert.deepEqual(urls.splice(0), ['/api/version', '/api/quotas?force', '/api/workspace?force', '/api/pipeline?force', '/api/pipeline/settings'], 'Refresh');
+  assert.deepEqual(urls.splice(0), ['/api/version', '/api/quotas?force', '/api/workspace?force', '/api/pipeline?force', '/api/pipeline/settings', '/api/cliproxy/routing'], 'Refresh');
   assert.equal(page.timers.length, 0, 'no new timers either');
   assert.ok(!/fetch\(/.test(html.slice(html.indexOf('// ---------- At a glance'), html.indexOf('async function refreshAll'))), 'the tile code fetches nothing');
 });
@@ -2059,4 +2061,167 @@ test('Weekly reserve is disabled, and Plans per day still works, when agentctl d
   assert.equal(page.element('weekly-reserve').disabled, true);
   assert.match(page.element('reserve-status').textContent, /needs a newer build-workflow/);
   assert.equal(page.element('plans-per-day').disabled, false);
+});
+
+// ---------- ChatGPT routing (/api/cliproxy/routing) ----------
+const routingAccount = (id, label, extra = {}) => ({
+  id, provider: 'codex', label, plan: 'plus', weight: 1, weightSet: false, disabled: false, needsSignIn: false, resting: false, restAt: null, restReason: null, ...extra,
+});
+const routingOf = (changes = {}) => ({
+  version: 1, available: true, strategy: 'weighted-round-robin', sessionAffinity: true, sessionAffinityTtl: '1h',
+  strategies: ['round-robin', 'weighted-round-robin', 'fill-first'], maxWeight: 100,
+  accounts: [routingAccount('aaaaaa01', 'a@example.com', { weight: 2, weightSet: true }), routingAccount('bbbbbb02', 'b@example.com')],
+  ...changes,
+});
+const typeWeight = (page, id, value) => page.element('routing-accounts').oninput({ target: { dataset: { account: id }, value } });
+const routingNotes = (page, ids = ['aaaaaa01', 'bbbbbb02']) => ids.map((id) => page.element(`routing-note-${id}`).textContent);
+
+test('the ChatGPT routing panel sits between the quota cards and the pipeline, with every control labelled', () => {
+  const panel = html.match(/<section class="workspace" id="routing"[\s\S]*?<\/section>/);
+  assert.ok(panel, 'the panel exists');
+  assert.ok(html.indexOf('id="legend"') < panel.index && panel.index < html.indexOf('id="pipeline"'));
+  assert.match(panel[0], /<label for="routing-strategy">Mode<\/label>/);
+  assert.match(panel[0], /<label class="routing-check"><input type="checkbox" id="routing-affinity"[^>]*> Keep each conversation on one account<\/label>/);
+});
+
+test('ChatGPT routing shows the mode, session affinity and each account’s weight and share of new conversations', async () => {
+  const page = await glancePage({ routing: routingOf() });
+  const { element } = page;
+  assert.equal(element('routing-meta').textContent, 'Weighted 2:1 · conversations stay on one account');
+  assert.equal(element('routing-strategy').disabled, false);
+  assert.equal(element('routing-strategy').innerHTML,
+    '<option value="round-robin">Round-robin</option><option value="weighted-round-robin">Weighted</option><option value="fill-first">Fill first</option>');
+  assert.equal(element('routing-strategy').value, 'weighted-round-robin');
+  assert.equal(element('routing-affinity').checked, true);
+  assert.match(element('routing-strategy-hint').textContent, /^New conversations are shared out by weight/);
+  assert.match(element('routing-affinity-hint').textContent, /stay on the account that answered first for up to 1h between requests/);
+  const rows = element('routing-accounts').innerHTML;
+  assert.ok(rows.includes('a@example.com<span class="plan">Plus</span>'), rows);
+  assert.match(rows, /<label for="routing-weight-aaaaaa01">Weight<\/label><input [^>]*id="routing-weight-aaaaaa01" data-account="aaaaaa01"[^>]*value="2">/);
+  assert.match(rows, /id="routing-weight-bbbbbb02"[^>]*value="1">/);
+  assert.ok(!rows.includes('class="badge"'), 'one provider: no provider badges');
+  assert.deepEqual(routingNotes(page), ['67% of new conversations', '33% of new conversations']);
+  assert.equal(element('routing-status').textContent, 'CLIProxyAPI applies a change at once, without a restart');
+});
+
+test('ChatGPT routing previews an edit before saving, and saves only what changed as one JSON request', async () => {
+  const posts = [];
+  let current = routingOf();
+  const page = await glancePage({
+    routing: (url, init) => {
+      if (init?.method === 'POST') {
+        const body = JSON.parse(init.body);
+        posts.push({ headers: { ...init.headers }, body });
+        current = routingOf({
+          strategy: body.strategy ?? current.strategy, sessionAffinity: body.sessionAffinity ?? current.sessionAffinity,
+          accounts: current.accounts.map((a) => ({ ...a, weight: body.weights?.[a.id] ?? a.weight })),
+        });
+      }
+      return current;
+    },
+  });
+  const { element } = page;
+  const submit = async () => { await element('routing-form').onsubmit({ preventDefault() {} }); await settle(); };
+
+  typeWeight(page, 'bbbbbb02', '2');
+  assert.deepEqual(routingNotes(page), ['50% of new conversations', '50% of new conversations']);
+  assert.equal(element('routing-status').textContent, 'Not saved yet');
+  element('routing-strategy').onchange({ target: { value: 'round-robin' } });
+  assert.match(element('routing-strategy-hint').textContent, /take turns.*Weights are ignored/);
+  element('routing-strategy').onchange({ target: { value: 'fill-first' } });
+  assert.deepEqual(routingNotes(page), ['Ready', 'Ready'], 'fill first has no fixed shares');
+
+  for (const bad of ['', '0', '101', '1.5', 'two']) {
+    typeWeight(page, 'bbbbbb02', bad);
+    await submit();
+    assert.equal(element('routing-status').textContent, 'Enter a whole number from 1 to 100 for b@example.com', bad);
+    assert.equal(element('routing-status').className.includes('warning'), true);
+  }
+  assert.equal(posts.length, 0);
+
+  typeWeight(page, 'bbbbbb02', '3');
+  element('routing-affinity').onchange({ target: { checked: false } });
+  await submit();
+  assert.deepEqual(posts, [{ headers: { 'Content-Type': 'application/json' }, body: { strategy: 'fill-first', sessionAffinity: false, weights: { bbbbbb02: 3 } } }]);
+  assert.equal(element('routing-status').textContent, 'Saved · CLIProxyAPI uses it for new conversations from now on');
+  assert.equal(element('routing-status').className.includes('healthy'), true);
+  assert.equal(element('routing-meta').textContent, 'Fill first · every request routed on its own');
+  assert.match(element('routing-accounts').innerHTML, /id="routing-weight-bbbbbb02"[^>]*value="3">/);
+  assert.equal(element('routing-save').disabled, false);
+
+  // Choosing what's already in use sends nothing.
+  element('routing-strategy').onchange({ target: { value: 'fill-first' } });
+  await submit();
+  assert.equal(posts.length, 1);
+  assert.match(element('routing-status').textContent, /^Nothing to save/);
+
+  // A later reading doesn't redraw a weight being typed, but its notes still update.
+  typeWeight(page, 'aaaaaa01', '5');
+  const drawn = element('routing-accounts').innerHTML;
+  current = routingOf({ strategy: 'weighted-round-robin', accounts: [
+    routingAccount('aaaaaa01', 'a@example.com', { weight: 2, resting: true, restAt: NOW + 3_600_000, restReason: 'usage limit reached' }),
+    routingAccount('bbbbbb02', 'b@example.com', { weight: 3 }),
+  ] });
+  await page.run('loadRouting()');
+  assert.equal(element('routing-accounts').innerHTML, drawn);
+  assert.match(routingNotes(page)[0], /^63% of new conversations · skipped until .+ \(usage limit reached\), so the others take its share$/);
+});
+
+test('ChatGPT routing says why it can’t read or save, and keeps its controls off until it can read', async () => {
+  const missing = await glancePage(); // a server without the endpoint
+  assert.equal(missing.element('routing-strategy').disabled, true);
+  assert.equal(missing.element('routing-affinity').disabled, true);
+  assert.equal(missing.element('routing-save').disabled, true);
+  assert.equal(missing.element('routing-meta').innerHTML, '<span class="warning">Unavailable</span>');
+  assert.match(missing.element('routing-status').textContent, /^Couldn’t read the routing from the dashboard server/);
+
+  const unreadable = await glancePage({ routing: { available: true } });
+  assert.match(unreadable.element('routing-status').textContent, /^Couldn’t read the routing/);
+
+  const noKey = await glancePage({ routing: { version: 1, available: false, problem: 'no-key' } });
+  assert.match(noKey.element('routing-status').textContent, /no CLIProxyAPI management key.+README’s “ChatGPT routing” section/);
+  assert.equal(noKey.element('routing-accounts').innerHTML, '');
+
+  const down = await glancePage({ routing: { version: 1, available: false, problem: 'CLIProxyAPI didn’t answer' } });
+  assert.equal(down.element('routing-status').textContent, 'CLIProxyAPI didn’t answer. Retrying every minute.');
+
+  const page = await glancePage({
+    routing: routingOf(),
+    respond: (url, init) => (url === '/api/cliproxy/routing' && init?.method === 'POST' ? { ok: false, status: 502, json: async () => ({ error: 'CLIProxyAPI answered HTTP 500' }) } : undefined),
+  });
+  page.element('routing-strategy').onchange({ target: { value: 'round-robin' } });
+  await page.element('routing-form').onsubmit({ preventDefault() {} });
+  assert.equal(page.element('routing-status').textContent, 'Not saved (CLIProxyAPI answered HTTP 500)');
+  assert.equal(page.element('routing-save').disabled, false);
+  assert.equal(page.element('routing-strategy').value, 'round-robin', 'the choice stays on screen to try again');
+});
+
+test('ChatGPT routing escapes account names and explains accounts that are off, signed out, resting or from another provider', async () => {
+  const page = await glancePage({ routing: routingOf({
+    strategy: 'sequential-fill',
+    accounts: [
+      routingAccount('aaaaaa01', '<img src=x onerror=alert(1)>', { plan: '<b>pro</b>' }),
+      routingAccount('bbbbbb02', 'off@example.com', { disabled: true }),
+      routingAccount('cccccc03', 'out@example.com', { needsSignIn: true }),
+      routingAccount('dddddd04', 'rest@example.com', { resting: true, restReason: 'failing' }),
+      routingAccount('eeeeee05', 'claude@example.com', { provider: 'claude' }),
+    ],
+  }) });
+  const rows = page.element('routing-accounts').innerHTML;
+  assert.ok(!/<(img|b)[\s>]/.test(rows), rows);
+  assert.ok(rows.includes('&lt;img src=x onerror=alert(1)&gt;'));
+  assert.ok(rows.includes('<span class="badge">claude</span>'), 'two providers: each row names its own');
+  // A mode this page doesn't know is still offered, under CLIProxyAPI's name for it.
+  assert.ok(page.element('routing-strategy').innerHTML.endsWith('<option value="sequential-fill">sequential-fill</option>'));
+  assert.equal(page.element('routing-meta').textContent, 'sequential-fill · conversations stay on one account');
+  assert.deepEqual(routingNotes(page, ['aaaaaa01', 'bbbbbb02', 'cccccc03', 'dddddd04', 'eeeeee05']), [
+    'Ready', 'Turned off in CLIProxyAPI, so it gets nothing', 'Needs signing in again in CLIProxyAPI',
+    'Skipped (failing), so the others take its share', 'Ready',
+  ]);
+  // In weighted mode, shares are within each provider, and an account that's turned off gets none.
+  page.element('routing-strategy').onchange({ target: { value: 'weighted-round-robin' } });
+  assert.deepEqual(routingNotes(page, ['aaaaaa01', 'bbbbbb02', 'cccccc03', 'dddddd04', 'eeeeee05']), [
+    '33% of new conversations', 'Turned off in CLIProxyAPI, so it gets nothing', '33% of new conversations · needs signing in again in CLIProxyAPI',
+    '33% of new conversations · skipped (failing), so the others take its share', '100% of new conversations',
+  ]);
 });

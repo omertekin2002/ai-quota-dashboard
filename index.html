@@ -426,8 +426,8 @@
     box-shadow: var(--shadow-xs);
   }
   .workspace-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; }
-  #workspace .workspace-head, #pipeline .workspace-head { align-items: center; justify-content: flex-start; }
-  #workspace-meta, #pipeline-meta { margin-left: auto; }
+  #workspace .workspace-head, #pipeline .workspace-head, #routing .workspace-head { align-items: center; justify-content: flex-start; }
+  #workspace-meta, #pipeline-meta, #routing-meta { margin-left: auto; }
   #workspace-meta .healthy, #pipeline-meta .healthy { color: var(--healthy-ink); font-weight: 500; }
   #workspace-meta .warning, #pipeline-meta .warning { color: var(--warning-ink); font-weight: 500; }
   #workspace-meta .critical, #pipeline-meta .critical { color: var(--critical-ink); font-weight: 500; }
@@ -595,7 +595,7 @@
   .incident-events .incident-gap { color: var(--muted-foreground); font-style: italic; }
 
   @media (max-width: 700px) {
-    #workspace-meta, #pipeline-meta { order: 3; flex-basis: 100%; margin-left: 0; }
+    #workspace-meta, #pipeline-meta, #routing-meta { order: 3; flex-basis: 100%; margin-left: 0; }
     #workspace-toggle, #pipeline-toggle { margin-left: auto; }
     .machine-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
     .diagnostics-grid { grid-template-columns: minmax(0, 1fr); }
@@ -673,6 +673,50 @@
   .settings-more summary:hover { color: var(--muted-foreground); }
   .settings-more summary:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; border-radius: 4px; }
   .settings-more .pipeline-settings { margin-top: 10px; }
+
+  /* CLIProxyAPI routing */
+  .routing-form { margin-top: 14px; font-size: 12.5px; color: var(--muted-foreground); }
+  .routing-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+  .routing-row > label { font-weight: 500; color: var(--foreground); }
+  .routing-field {
+    font: inherit;
+    font-size: 13px;
+    height: 30px;
+    color: var(--foreground);
+    background: var(--background);
+    border: 1px solid var(--input);
+    border-radius: var(--radius-sm);
+    padding: 4px 8px;
+    box-shadow: var(--shadow-xs);
+    transition: border-color 140ms ease, box-shadow 140ms ease;
+  }
+  input.routing-field { width: 5em; font-variant-numeric: tabular-nums; }
+  .routing-field:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 3px var(--ring-soft); }
+  .routing-field:disabled { opacity: 0.5; cursor: not-allowed; background: var(--muted); }
+  .routing-check { display: inline-flex; align-items: center; gap: 7px; font-weight: 500; color: var(--foreground); cursor: pointer; }
+  .routing-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--primary); }
+  .routing-check input:disabled { cursor: not-allowed; }
+  .routing-hint { margin: 6px 0 0; font-size: 12px; color: var(--muted-foreground); }
+  .routing-accounts { list-style: none; margin: 14px 0 0; padding: 0; }
+  .routing-account {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 3px 14px;
+    align-items: center;
+    padding: 9px 0;
+    border-top: 1px solid var(--border);
+  }
+  .routing-account:last-child { border-bottom: 1px solid var(--border); }
+  .routing-account .name { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; font-size: 13px; font-weight: 500; color: var(--foreground); overflow-wrap: anywhere; }
+  .routing-account .note { grid-column: 1; font-size: 12px; color: var(--muted-foreground); }
+  .routing-account .note.warning { color: var(--warning-ink); }
+  .routing-weight { grid-column: 2; grid-row: 1 / span 2; display: flex; align-items: center; gap: 7px; }
+  .routing-weight label { font-size: 12px; color: var(--muted-foreground); }
+  .routing-save { margin-top: 12px; }
+  .routing-save button { min-height: 30px; padding: 4px 11px; font-size: 12.5px; }
+  .routing-save .settings-status { color: var(--muted-foreground); font-size: 12px; }
+  .routing-save .settings-status.healthy { color: var(--healthy-ink); }
+  .routing-save .settings-status.warning { color: var(--warning-ink); }
 
   .attention-group { margin: 12px 0 6px; font-size: 12px; font-weight: 500; color: var(--muted-foreground); }
   .attention-list, .pipe-list { list-style: none; margin: 0; padding: 0; }
@@ -869,6 +913,26 @@
     <span class="key"><span class="swatch"></span>Quota left</span>
     <span class="key"><span class="tick"></span>Time left in the window. A bar that ends left of the tick means you're using it faster than it resets.</span>
   </div>
+  <section class="workspace" id="routing" aria-labelledby="routing-title">
+    <div class="workspace-head">
+      <h2 id="routing-title">ChatGPT routing</h2>
+      <div class="workspace-meta" id="routing-meta">Loading…</div>
+    </div>
+    <form class="routing-form" id="routing-form" novalidate>
+      <div class="routing-row">
+        <label for="routing-strategy">Mode</label>
+        <select class="routing-field" id="routing-strategy" disabled aria-describedby="routing-strategy-hint"></select>
+        <label class="routing-check"><input type="checkbox" id="routing-affinity" disabled aria-describedby="routing-affinity-hint"> Keep each conversation on one account</label>
+      </div>
+      <p class="routing-hint" id="routing-strategy-hint"></p>
+      <p class="routing-hint" id="routing-affinity-hint"></p>
+      <ul class="routing-accounts" id="routing-accounts"></ul>
+      <div class="routing-row routing-save">
+        <button type="submit" id="routing-save" disabled>Save</button>
+        <span class="settings-status" id="routing-status" role="status">Loading…</span>
+      </div>
+    </form>
+  </section>
   <section class="workspace pipeline" id="pipeline" aria-labelledby="pipeline-title">
     <div class="workspace-head">
       <h2 id="pipeline-title">Agent pipeline</h2>
@@ -1763,6 +1827,183 @@
     };
   }
 
+  // ---------- ChatGPT routing (/api/cliproxy/routing, through CLIProxyAPI's management API) ----------
+  // How CLIProxyAPI shares new conversations between the ChatGPT accounts signed in to it. The form keeps what's chosen
+  // but not saved in `routingDraft`, so the minute-by-minute reload only redraws the inputs while nothing is pending.
+  let routing = null; // the last reading; false when none has loaded
+  let routingDraft = null; // { strategy?, sessionAffinity?, weights: { <account id>: typed text } } while there are edits
+  let routingMessage = null; // after a save, until the next edit
+  let routingRows = ''; // the account ids the rows were drawn for
+  let routingModes = ''; // the modes the select was filled with
+  const ROUTING_MODES = {
+    'round-robin': { label: 'Round-robin', hint: 'New conversations take turns across the accounts, one each. Weights are ignored.' },
+    'weighted-round-robin': { label: 'Weighted', hint: 'New conversations are shared out by weight: an account with weight 2 gets twice as many as one with weight 1.' },
+    'fill-first': { label: 'Fill first', hint: 'New conversations go to one account until it hits a limit, then to the next. Weights are ignored.' },
+  };
+  const routingModeLabel = (m) => ROUTING_MODES[m]?.label || m;
+  // A reply the panel can draw: unavailable with its reason, or a reading with its modes and accounts.
+  const routingReadable = (r) => r?.version === 1 && (r.available === false
+    || (r.available === true && typeof r.strategy === 'string' && Array.isArray(r.strategies) && Array.isArray(r.accounts) && Number.isInteger(r.maxWeight)));
+  // What the form shows: the draft over the reading.
+  function routingChosen() {
+    const r = routing || {};
+    const weights = {};
+    for (const a of r.accounts || []) weights[a.id] = routingDraft?.weights?.[a.id] ?? String(a.weight);
+    return { strategy: routingDraft?.strategy ?? r.strategy, sessionAffinity: routingDraft?.sessionAffinity ?? r.sessionAffinity, weights };
+  }
+  // The share of new conversations each account gets in the chosen mode, among the accounts of its provider that are
+  // turned on. Null where it depends on more than the settings (fill first) or a weight isn't a valid number yet.
+  function routingShares(chosen) {
+    const shares = {};
+    if (chosen.strategy !== 'round-robin' && chosen.strategy !== 'weighted-round-robin') return shares;
+    const weightOf = (a) => {
+      if (chosen.strategy === 'round-robin') return 1;
+      const n = Number(chosen.weights[a.id]);
+      return Number.isInteger(n) && n >= 1 && n <= routing.maxWeight ? n : null;
+    };
+    const on = routing.accounts.filter((a) => !a.disabled);
+    for (const a of on) {
+      const pool = on.filter((b) => b.provider === a.provider).map(weightOf);
+      if (pool.includes(null)) continue;
+      shares[a.id] = Math.round((weightOf(a) / pool.reduce((x, y) => x + y, 0)) * 100);
+    }
+    return shares;
+  }
+  function routingNote(a, share) {
+    if (a.disabled) return { text: 'Turned off in CLIProxyAPI, so it gets nothing', level: 'warning' };
+    const parts = [];
+    if (share != null) parts.push(`${share}% of new conversations`);
+    if (a.needsSignIn) return { text: [...parts, 'needs signing in again in CLIProxyAPI'].join(' · '), level: 'warning' };
+    if (a.resting) {
+      const until = a.restAt && a.restAt > Date.now() ? ` until ${fmtClock(a.restAt)}` : '';
+      return { text: [...parts, `skipped${until} (${a.restReason || 'failing'}), so the others take its share`].join(' · '), level: 'warning' };
+    }
+    return { text: parts.join(' · ') || 'Ready', level: '' };
+  }
+  // The changes from the reading to what the form shows, as the request body; `error` when a weight can't be sent.
+  function routingChanges() {
+    const chosen = routingChosen(), body = {};
+    if (chosen.strategy !== routing.strategy) body.strategy = chosen.strategy;
+    if (chosen.sessionAffinity !== routing.sessionAffinity) body.sessionAffinity = chosen.sessionAffinity;
+    for (const a of routing.accounts) {
+      const text = String(chosen.weights[a.id]).trim(), n = text === '' ? NaN : Number(text);
+      if (!Number.isInteger(n) || n < 1 || n > routing.maxWeight) return { error: `Enter a whole number from 1 to ${routing.maxWeight} for ${a.label}` };
+      if (n !== a.weight) (body.weights ||= {})[a.id] = n;
+    }
+    return { body };
+  }
+  function renderRouting() {
+    const ok = routing?.available === true;
+    const strategy = $('routing-strategy'), affinity = $('routing-affinity'), list = $('routing-accounts'), status = $('routing-status');
+    strategy.disabled = affinity.disabled = $('routing-save').disabled = !ok;
+    if (!ok) {
+      const problem = routing === null ? null
+        : routing === false ? 'Couldn’t read the routing from the dashboard server. Retrying every minute.'
+        : routing.problem === 'no-key' ? 'The dashboard has no CLIProxyAPI management key, so it can’t read or change the routing. The README’s “ChatGPT routing” section says how to add one.'
+        : `${routing.problem || 'CLIProxyAPI didn’t answer'}. Retrying every minute.`;
+      $('routing-meta').innerHTML = problem ? '<span class="warning">Unavailable</span>' : 'Loading…';
+      status.className = `settings-status${problem ? ' warning' : ''}`;
+      status.textContent = problem || 'Loading…';
+      $('routing-strategy-hint').textContent = $('routing-affinity-hint').textContent = '';
+      list.innerHTML = '';
+      routingRows = routingModes = '';
+      return;
+    }
+    const chosen = routingChosen();
+    // A mode CLIProxyAPI reports that this page doesn't know still shows, under its own name.
+    const modes = [...new Set([...routing.strategies, routing.strategy])];
+    if (modes.join(' ') !== routingModes) {
+      strategy.innerHTML = modes.map((m) => `<option value="${esc(m)}">${esc(routingModeLabel(m))}</option>`).join('');
+      routingModes = modes.join(' ');
+    }
+    strategy.value = chosen.strategy;
+    affinity.checked = chosen.sessionAffinity;
+    $('routing-strategy-hint').textContent = ROUTING_MODES[chosen.strategy]?.hint || '';
+    const ttl = routing.sessionAffinityTtl ? ` for up to ${routing.sessionAffinityTtl} between requests` : '';
+    $('routing-affinity-hint').textContent = chosen.sessionAffinity
+      ? `A conversation and its subagents stay on the account that answered first${ttl}, so the mode applies to new conversations.`
+      : 'Every request is routed on its own, so one conversation can move between accounts.';
+
+    const accounts = routing.accounts;
+    const shares = routingShares(chosen);
+    const providers = new Set(accounts.map((a) => a.provider));
+    const ids = accounts.map((a) => a.id).join(' ');
+    // Redraw the rows when the accounts change or nothing is pending; otherwise only their notes, so typing is kept.
+    if (ids !== routingRows || !routingDraft) {
+      list.innerHTML = accounts.length ? accounts.map((a) => `<li class="routing-account">
+          <div class="name">${esc(a.label)}${a.plan ? `<span class="plan">${esc(a.plan.replace(/^./, (c) => c.toUpperCase()))}</span>` : ''}${providers.size > 1 ? `<span class="badge">${esc(a.provider)}</span>` : ''}</div>
+          <div class="note" id="routing-note-${a.id}"></div>
+          <div class="routing-weight"><label for="routing-weight-${a.id}">Weight</label><input class="routing-field" id="routing-weight-${a.id}" data-account="${a.id}" type="number" inputmode="numeric" min="1" max="${routing.maxWeight}" step="1" value="${esc(chosen.weights[a.id])}"></div>
+        </li>`).join('') : '<li class="routing-account"><div class="note">No accounts are signed in to CLIProxyAPI.</div></li>';
+      routingRows = ids;
+    }
+    for (const a of accounts) {
+      const note = routingNote(a, shares[a.id]), el = $(`routing-note-${a.id}`);
+      el.className = `note ${note.level}`;
+      el.textContent = note.text.replace(/^./, (c) => c.toUpperCase());
+    }
+
+    const weighted = accounts.filter((a) => !a.disabled).map((a) => a.weight);
+    const ratio = routing.strategy === 'weighted-round-robin' && weighted.length > 1 ? ` ${weighted.join(':')}` : '';
+    $('routing-meta').textContent = `${routingModeLabel(routing.strategy)}${ratio} · ${routing.sessionAffinity ? 'conversations stay on one account' : 'every request routed on its own'}`;
+    const changes = routingDraft ? routingChanges() : null;
+    const pending = changes && (changes.error || Object.keys(changes.body).length);
+    status.className = `settings-status ${routingMessage?.level || ''}`;
+    status.textContent = routingMessage ? routingMessage.text : pending ? 'Not saved yet' : 'CLIProxyAPI applies a change at once, without a restart';
+  }
+  async function loadRouting() {
+    try {
+      const res = await fetch('/api/cliproxy/routing', { cache: 'no-store', signal: timeoutSignal(30_000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const reply = await res.json();
+      if (!routingReadable(reply)) throw new Error('unreadable reply');
+      routing = reply;
+    } catch {
+      if (!routing) routing = false;
+    }
+    renderRouting();
+  }
+  const routingEdited = (change) => {
+    routingDraft = { weights: {}, ...routingDraft, ...change };
+    routingMessage = null;
+    renderRouting();
+  };
+  $('routing-strategy').onchange = (e) => routingEdited({ strategy: e.target.value });
+  $('routing-affinity').onchange = (e) => routingEdited({ sessionAffinity: e.target.checked });
+  $('routing-accounts').oninput = (e) => {
+    const id = e.target?.dataset?.account;
+    if (id) routingEdited({ weights: { ...routingDraft?.weights, [id]: e.target.value } });
+  };
+  $('routing-form').onsubmit = async (e) => {
+    e.preventDefault();
+    if (routing?.available !== true) return;
+    const { body, error } = routingChanges();
+    if (error) {
+      routingMessage = { text: error, level: 'warning' };
+      return renderRouting();
+    }
+    if (!Object.keys(body).length) {
+      routingDraft = null;
+      routingMessage = { text: 'Nothing to save: that’s what CLIProxyAPI already uses', level: '' };
+      return renderRouting();
+    }
+    $('routing-save').disabled = true;
+    try {
+      const res = await fetch('/api/cliproxy/routing', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: timeoutSignal(30_000),
+      });
+      const reply = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(reply?.error || `HTTP ${res.status}`);
+      if (!routingReadable(reply)) throw new Error('unreadable reply');
+      routing = reply;
+      routingDraft = null;
+      routingMessage = { text: 'Saved · CLIProxyAPI uses it for new conversations from now on', level: 'healthy' };
+    } catch (err) {
+      routingMessage = { text: `Not saved (${err.message || 'can’t reach the dashboard server'})`, level: 'warning' };
+    }
+    renderRouting();
+  };
+
   // Remember which repos are expanded across re-renders (toggle doesn't bubble, so listen while capturing).
   document.addEventListener('toggle', (e) => {
     const slug = e.target?.dataset?.slug;
@@ -1844,7 +2085,7 @@
   async function refreshAll(force = false) {
     $('refresh').disabled = true;
     try {
-      await Promise.all([load(force), loadWorkspace(force), loadPipeline(force), loadPipelineSettings()]);
+      await Promise.all([load(force), loadWorkspace(force), loadPipeline(force), loadPipelineSettings(), loadRouting()]);
     } finally {
       $('refresh').disabled = false;
     }
@@ -2211,7 +2452,7 @@
 
   refreshAll();
   setInterval(() => document.visibilityState === 'visible' && loadWorkspace(), 30_000);
-  setInterval(() => document.visibilityState === 'visible' && (loadPipeline(), loadPipelineSettings()), 60_000);
+  setInterval(() => document.visibilityState === 'visible' && (loadPipeline(), loadPipelineSettings(), loadRouting()), 60_000);
   setInterval(load, 120_000);
   setInterval(() => { render(true); renderWorkspace(true); renderPipeline(); }, 15_000);
 </script>

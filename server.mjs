@@ -18,6 +18,7 @@ import { getWorkspaceStatus, startWorkspaceMonitoring } from './workspace.mjs';
 import { getPipelineOverview, startPipelineOverview } from './pipeline-overview.mjs';
 import { createVersionMonitor, startVersionMonitoring } from './version.mjs';
 import { pipelineSettings, SettingsInputError } from './pipeline-settings.mjs';
+import { cliproxyRouting, RoutingError } from './cliproxy-routing.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -28,9 +29,9 @@ class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
-// The only request that changes anything. A page on another site could still POST here from the owner's browser
-// (the Host header is ours then), so writes also need a JSON body, which a plain form can't send, and an Origin
-// header naming one of our hosts.
+// The body of a request that changes something (pipeline settings, CLIProxyAPI routing). A page on another site
+// could still POST here from the owner's browser (the Host header is ours then), so writes also need a JSON body,
+// which a plain form can't send, and an Origin header naming one of our hosts.
 async function readJsonBody(req, allowedHosts) {
   let origin = null;
   try { origin = new URL(req.headers.origin).host; } catch {}
@@ -54,6 +55,7 @@ async function readJsonBody(req, allowedHosts) {
 // `getVersion` returns cached state only (see version.mjs), so /healthz never waits on git or a collector.
 export function createDashboardServer({
   getQuotas, getWorkspaceStatus, getPipelineOverview, getVersion = () => UNKNOWN_VERSION, settings = pipelineSettings,
+  routing = cliproxyRouting,
   allowedHosts = parseAllowedHosts(), indexFile = path.join(HERE, 'index.html'), log = console.error,
 }) {
   const api = {
@@ -77,9 +79,11 @@ export function createDashboardServer({
     }
     const send = (status, data) => res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(data));
     try {
-      if (url.pathname === '/api/pipeline/settings') {
-        if (req.method === 'GET') send(200, await settings.get());
-        else if (req.method === 'POST') send(200, await settings.set(await readJsonBody(req, allowedHosts)));
+      const writable = { '/api/pipeline/settings': settings, '/api/cliproxy/routing': routing };
+      if (Object.hasOwn(writable, url.pathname)) {
+        const target = writable[url.pathname];
+        if (req.method === 'GET') send(200, await target.get());
+        else if (req.method === 'POST') send(200, await target.set(await readJsonBody(req, allowedHosts)));
         else res.writeHead(405, { Allow: 'GET, POST' }).end();
       } else if (Object.hasOwn(api, url.pathname)) {
         const data = await api[url.pathname](url.searchParams.has('force'));
@@ -91,7 +95,7 @@ export function createDashboardServer({
         res.writeHead(404).end();
       }
     } catch (err) {
-      if (err instanceof HttpError || err instanceof SettingsInputError) {
+      if (err instanceof HttpError || err instanceof SettingsInputError || err instanceof RoutingError) {
         if (res.headersSent) return void res.destroy();
         return void send(err.status || 400, { error: err.message });
       }
