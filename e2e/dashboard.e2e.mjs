@@ -126,14 +126,15 @@ function fakeCliproxy(state, calls) {
     if (route === '/config/routing') return reply(200, { strategy: c.strategy, 'session-affinity': c.affinity, 'session-affinity-ttl': '1h' });
     if (route === '/credentials') {
       return reply(200, { files: c.accounts.map((a) => ({
-        name: `codex-${a.email}-plus.json`, auth_index: a.id, provider: 'codex', label: a.email, email: a.email, disabled: false,
+        name: `codex-${a.email}-plus.json`, auth_index: a.id, provider: 'codex', label: a.email, email: a.email, disabled: !!a.disabled,
         unavailable: !!a.restingUntil, next_retry_after: a.restingUntil ? new Date(a.restingUntil).toISOString() : undefined,
         status_message: a.restingUntil ? JSON.stringify({ error: { type: 'usage_limit_reached' } }) : '', quota: { signals: { 'X-Codex-Plan-Type': 'plus' } },
-        ...(a.weight ? { weight: a.weight } : {}),
+        ...(a.weight !== undefined ? { weight: a.weight } : {}),
       })) });
     }
     if (route === '/config/routing/strategy') return (c.strategy = body, reply(200, { status: 'ok' }));
     if (route === '/config/routing/session-affinity') return (c.affinity = body, reply(200, { status: 'ok' }));
+    if (route === '/credentials/status') return (c.accounts.find((a) => `codex-${a.email}-plus.json` === body.name).disabled = body.disabled, reply(200, { status: 'ok' }));
     if (route === '/credentials/fields') return (c.accounts.find((a) => `codex-${a.email}-plus.json` === body.name).weight = body.weight, reply(200, { status: 'ok' }));
     return reply(404, {});
   };
@@ -895,9 +896,9 @@ test('ChatGPT routing: see each account’s share, preview an edit, and save a n
   await page.locator(`#routing-weight-${b}`).fill('2');
   await expect(page.locator(`#routing-note-${b}`)).toHaveText('50% of new conversations');
   await expect(status).toHaveText('Not saved yet');
-  await page.locator(`#routing-weight-${b}`).fill('0');
+  await page.locator(`#routing-weight-${b}`).fill('101');
   await page.locator(`#routing-weight-${b}`).press('Enter');
-  await expect(status).toHaveText('Enter a whole number from 1 to 100 for second@example.com');
+  await expect(status).toHaveText('Enter a whole number from 0 to 100 for second@example.com');
   expect(dash.calls.cliproxy).toEqual([]);
 
   await page.locator(`#routing-weight-${b}`).fill('3');
@@ -926,4 +927,41 @@ test('ChatGPT routing: see each account’s share, preview an edit, and save a n
   const foreign = await page.request.post(`${dash.origin}/api/cliproxy/routing`, { headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' }, data: { strategy: 'round-robin' } });
   expect(foreign.status()).toBe(403);
   expect(dash.calls.cliproxy).toHaveLength(3);
+});
+
+test('ChatGPT routing: turn an account off with Use, can’t turn off the last one, and turn it back on with weight 0', async ({ page, dash }) => {
+  await dash.open();
+  const [a, b] = ['5f96784e7e4ea919', '4087c18bc05c19f4'];
+  const status = page.locator('#routing-status');
+  const useB = page.locator(`#routing-use-${b}`);
+  await expect(useB).toBeChecked();
+  await useB.uncheck();
+  await expect(page.locator(`#routing-note-${b}`)).toHaveText('Not in use, so it gets no conversations');
+  await expect(page.locator(`#routing-weight-${b}`)).toBeDisabled();
+  await expect(page.locator(`#routing-note-${a}`)).toHaveText(/^100% of new conversations/);
+  // The other one can't go too: the warning shows at once and Save sends nothing.
+  await page.locator(`#routing-use-${a}`).uncheck();
+  await expect(status).toHaveText('Keep at least one ChatGPT account in use: with none, every request to it fails');
+  await page.locator('#routing-save').click();
+  await expect(status).toHaveText('Keep at least one ChatGPT account in use: with none, every request to it fails');
+  expect(dash.calls.cliproxy).toEqual([]);
+  await page.locator(`#routing-use-${a}`).check();
+  await page.locator('#routing-save').click();
+  await expect(status).toHaveText('Saved · CLIProxyAPI uses it for new conversations from now on');
+  await expect(page.locator('#routing-meta')).toHaveText('Weighted · 1 account not in use · conversations stay on one account');
+  expect(dash.calls.cliproxy).toEqual([['PATCH', '/credentials/status', { name: 'codex-second@example.com-plus.json', disabled: true }]]);
+  await expectNoSideScroll(page);
+
+  await dash.reload();
+  await expect(useB).not.toBeChecked();
+  await useB.check();
+  await page.locator(`#routing-weight-${b}`).fill('0');
+  await expect(page.locator(`#routing-note-${b}`)).toHaveText('Weight 0, so it gets no new conversations');
+  await page.locator(`#routing-weight-${b}`).press('Enter');
+  await expect(page.locator('#routing-meta')).toHaveText('Weighted 2:0 · conversations stay on one account');
+  expect(dash.calls.cliproxy.slice(1)).toEqual([
+    ['PATCH', '/credentials/status', { name: 'codex-second@example.com-plus.json', disabled: false }],
+    ['PATCH', '/credentials/fields', { name: 'codex-second@example.com-plus.json', weight: 0 }],
+  ]);
+  await expectNoSideScroll(page);
 });

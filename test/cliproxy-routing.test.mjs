@@ -60,6 +60,12 @@ function fakeProxy({ fail } = {}) {
       if (body.weight === null) delete f.weight; else f.weight = body.weight;
       return reply(200, { status: 'ok' });
     }
+    if (init.method === 'PATCH' && route === '/credentials/status') {
+      const f = state.files.find((x) => x.name === body.name);
+      if (!f) return reply(404, { error: 'auth file not found' });
+      f.disabled = body.disabled;
+      return reply(200, { status: 'ok', disabled: body.disabled });
+    }
     return reply(404, { error: 'not found' });
   }
   return { state, calls, fetchImpl };
@@ -108,10 +114,53 @@ test('a change sets the weights by credential name, then the mode, then session 
   assert.deepEqual(proxy.calls.slice(-2).map((c) => c.route), ['/config/routing', '/credentials']);
 });
 
-test('a mode change alone doesn’t list the credentials first', async (t) => {
+test('every change reads the routing first, so it can check what the change leaves in use', async (t) => {
   const proxy = fakeProxy();
   await routingFor(t, proxy).set({ strategy: 'fill-first' });
-  assert.deepEqual(proxy.calls.map((c) => `${c.method} ${c.route}`), ['PUT /config/routing/strategy', 'GET /config/routing', 'GET /credentials']);
+  assert.deepEqual(proxy.calls.map((c) => `${c.method} ${c.route}`), [
+    'GET /config/routing', 'GET /credentials', 'PUT /config/routing/strategy', 'GET /config/routing', 'GET /credentials',
+  ]);
+});
+
+test('an account can be turned off or on, and given weight 0: turned on first, then weights, then turned off last', async (t) => {
+  const proxy = fakeProxy();
+  proxy.state.files[0].disabled = true; // the first account starts turned off
+  proxy.state.files[1].weight = -3; // CLIProxyAPI reads a negative weight as 0
+  assert.deepEqual((await routingFor(t, proxy).get()).accounts.map((a) => [a.disabled, a.weight]), [[true, 2], [false, 0]]);
+  proxy.calls.length = 0;
+  const view = await routingFor(t, proxy).set({ enabled: { [GMAIL.auth_index]: false, [HOTMAIL.auth_index]: true }, weights: { [GMAIL.auth_index]: 0 }, strategy: 'round-robin' });
+  assert.deepEqual(proxy.calls.filter((c) => c.method !== 'GET').map((c) => [c.method, c.route, c.body]), [
+    ['PATCH', '/credentials/status', { name: HOTMAIL.name, disabled: false }],
+    ['PATCH', '/credentials/fields', { name: GMAIL.name, weight: 0 }],
+    ['PUT', '/config/routing/strategy', 'round-robin'],
+    ['PATCH', '/credentials/status', { name: GMAIL.name, disabled: true }],
+  ]);
+  assert.deepEqual(view.accounts.map((a) => [a.disabled, a.weight]), [[false, 2], [true, 0]]);
+});
+
+test('a change that would leave ChatGPT without an account in use is refused before anything is written', async (t) => {
+  const refused = [
+    { enabled: { [HOTMAIL.auth_index]: false, [GMAIL.auth_index]: false } },
+    { weights: { [HOTMAIL.auth_index]: 0, [GMAIL.auth_index]: 0 } }, // weighted mode skips weight 0
+    { enabled: { [GMAIL.auth_index]: false }, weights: { [HOTMAIL.auth_index]: 0 } },
+  ];
+  for (const body of refused) {
+    const proxy = fakeProxy();
+    await assert.rejects(routingFor(t, proxy).set(body), (err) => err.status === 400
+      && err.message === 'keep at least one ChatGPT account in use: with none, every request to it fails', JSON.stringify(body));
+    assert.deepEqual(proxy.calls.filter((c) => c.method !== 'GET'), []);
+  }
+  // Weight 0 everywhere is fine in a mode that ignores weights, and so is one account left, even one that is resting.
+  const proxy = fakeProxy();
+  proxy.state.routing.strategy = 'round-robin';
+  await routingFor(t, proxy).set({ weights: { [HOTMAIL.auth_index]: 0, [GMAIL.auth_index]: 0 } });
+  await assert.rejects(routingFor(t, proxy).set({ strategy: 'weighted-round-robin' }), (err) => err.status === 400);
+  await routingFor(t, proxy).set({ weights: { [HOTMAIL.auth_index]: 1 }, enabled: { [GMAIL.auth_index]: false } });
+  assert.equal(proxy.state.files[1].disabled, true);
+  // A provider that already had no account in use doesn't block other changes.
+  proxy.state.files[0].disabled = true;
+  await routingFor(t, proxy).set({ sessionAffinity: false });
+  assert.equal(proxy.state.routing['session-affinity'], false);
 });
 
 test('bad changes are refused with 400 before anything is written', async (t) => {
@@ -119,7 +168,9 @@ test('bad changes are refused with 400 before anything is written', async (t) =>
   const routing = routingFor(t, proxy);
   const bad = [
     null, [], 'round-robin', {}, { strategy: 'random' }, { strategy: 1 }, { sessionAffinity: 'yes' }, { mode: 'fill-first' },
-    { weights: {} }, { weights: [] }, { weights: { [GMAIL.auth_index]: 0 } }, { weights: { [GMAIL.auth_index]: MAX_WEIGHT + 1 } },
+    { weights: {} }, { weights: [] }, { weights: { [GMAIL.auth_index]: -1 } }, { weights: { [GMAIL.auth_index]: MAX_WEIGHT + 1 } },
+    { enabled: {} }, { enabled: { [GMAIL.auth_index]: 'no' } }, { enabled: { [GMAIL.auth_index]: 0 } }, { enabled: { [GMAIL.name]: false } },
+    { enabled: { abcdef0123456789: false } },
     { weights: { [GMAIL.auth_index]: 1.5 } }, { weights: { [GMAIL.auth_index]: '2' } }, { weights: { '../config': 2 } },
     { weights: { [GMAIL.name]: 2 } }, { strategy: 'fill-first', weights: { [GMAIL.auth_index]: -1 } },
     // Shaped like an auth index, but no such account: the list is read, nothing is written.

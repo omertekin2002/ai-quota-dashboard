@@ -2074,6 +2074,25 @@ const routingOf = (changes = {}) => ({
   ...changes,
 });
 const typeWeight = (page, id, value) => page.element('routing-accounts').oninput({ target: { dataset: { account: id }, value } });
+const setUse = (page, id, checked) => page.element('routing-accounts').onchange({ target: { dataset: { use: id }, checked } });
+// A fake /api/cliproxy/routing that applies each POST to `current`, recording the bodies in `posts`.
+function routingServer(posts, start = routingOf()) {
+  let current = start;
+  return {
+    reply: (url, init) => {
+      if (init?.method === 'POST') {
+        const body = JSON.parse(init.body);
+        posts.push({ headers: { ...init.headers }, body });
+        current = routingOf({
+          strategy: body.strategy ?? current.strategy, sessionAffinity: body.sessionAffinity ?? current.sessionAffinity,
+          accounts: current.accounts.map((a) => ({ ...a, weight: body.weights?.[a.id] ?? a.weight, disabled: body.enabled && a.id in body.enabled ? !body.enabled[a.id] : a.disabled })),
+        });
+      }
+      return current;
+    },
+    set: (next) => { current = next; },
+  };
+}
 const routingNotes = (page, ids = ['aaaaaa01', 'bbbbbb02']) => ids.map((id) => page.element(`routing-note-${id}`).textContent);
 
 test('the ChatGPT routing panel sits between the quota cards and the pipeline, with every control labelled', () => {
@@ -2106,20 +2125,8 @@ test('ChatGPT routing shows the mode, session affinity and each account’s weig
 
 test('ChatGPT routing previews an edit before saving, and saves only what changed as one JSON request', async () => {
   const posts = [];
-  let current = routingOf();
-  const page = await glancePage({
-    routing: (url, init) => {
-      if (init?.method === 'POST') {
-        const body = JSON.parse(init.body);
-        posts.push({ headers: { ...init.headers }, body });
-        current = routingOf({
-          strategy: body.strategy ?? current.strategy, sessionAffinity: body.sessionAffinity ?? current.sessionAffinity,
-          accounts: current.accounts.map((a) => ({ ...a, weight: body.weights?.[a.id] ?? a.weight })),
-        });
-      }
-      return current;
-    },
-  });
+  const server = routingServer(posts);
+  const page = await glancePage({ routing: server.reply });
   const { element } = page;
   const submit = async () => { await element('routing-form').onsubmit({ preventDefault() {} }); await settle(); };
 
@@ -2131,10 +2138,10 @@ test('ChatGPT routing previews an edit before saving, and saves only what change
   element('routing-strategy').onchange({ target: { value: 'fill-first' } });
   assert.deepEqual(routingNotes(page), ['Ready', 'Ready'], 'fill first has no fixed shares');
 
-  for (const bad of ['', '0', '101', '1.5', 'two']) {
+  for (const bad of ['', '-1', '101', '1.5', 'two']) {
     typeWeight(page, 'bbbbbb02', bad);
     await submit();
-    assert.equal(element('routing-status').textContent, 'Enter a whole number from 1 to 100 for b@example.com', bad);
+    assert.equal(element('routing-status').textContent, 'Enter a whole number from 0 to 100 for b@example.com', bad);
     assert.equal(element('routing-status').className.includes('warning'), true);
   }
   assert.equal(posts.length, 0);
@@ -2158,10 +2165,10 @@ test('ChatGPT routing previews an edit before saving, and saves only what change
   // A later reading doesn't redraw a weight being typed, but its notes still update.
   typeWeight(page, 'aaaaaa01', '5');
   const drawn = element('routing-accounts').innerHTML;
-  current = routingOf({ strategy: 'weighted-round-robin', accounts: [
+  server.set(routingOf({ strategy: 'weighted-round-robin', accounts: [
     routingAccount('aaaaaa01', 'a@example.com', { weight: 2, resting: true, restAt: NOW + 3_600_000, restReason: 'usage limit reached' }),
     routingAccount('bbbbbb02', 'b@example.com', { weight: 3 }),
-  ] });
+  ] }));
   await page.run('loadRouting()');
   assert.equal(element('routing-accounts').innerHTML, drawn);
   assert.match(routingNotes(page)[0], /^63% of new conversations · skipped until .+ \(usage limit reached\), so the others take its share$/);
@@ -2213,15 +2220,60 @@ test('ChatGPT routing escapes account names and explains accounts that are off, 
   assert.ok(rows.includes('<span class="badge">claude</span>'), 'two providers: each row names its own');
   // A mode this page doesn't know is still offered, under CLIProxyAPI's name for it.
   assert.ok(page.element('routing-strategy').innerHTML.endsWith('<option value="sequential-fill">sequential-fill</option>'));
-  assert.equal(page.element('routing-meta').textContent, 'sequential-fill · conversations stay on one account');
+  assert.equal(page.element('routing-meta').textContent, 'sequential-fill · 1 account not in use · conversations stay on one account');
   assert.deepEqual(routingNotes(page, ['aaaaaa01', 'bbbbbb02', 'cccccc03', 'dddddd04', 'eeeeee05']), [
-    'Ready', 'Turned off in CLIProxyAPI, so it gets nothing', 'Needs signing in again in CLIProxyAPI',
+    'Ready', 'Not in use, so it gets no conversations', 'Needs signing in again in CLIProxyAPI',
     'Skipped (failing), so the others take its share', 'Ready',
   ]);
   // In weighted mode, shares are within each provider, and an account that's turned off gets none.
   page.element('routing-strategy').onchange({ target: { value: 'weighted-round-robin' } });
   assert.deepEqual(routingNotes(page, ['aaaaaa01', 'bbbbbb02', 'cccccc03', 'dddddd04', 'eeeeee05']), [
-    '33% of new conversations', 'Turned off in CLIProxyAPI, so it gets nothing', '33% of new conversations · needs signing in again in CLIProxyAPI',
+    '33% of new conversations', 'Not in use, so it gets no conversations', '33% of new conversations · needs signing in again in CLIProxyAPI',
     '33% of new conversations · skipped (failing), so the others take its share', '100% of new conversations',
   ]);
+});
+
+test('ChatGPT routing: Use turns an account off or on, weight 0 leaves it out of Weighted mode, and one account always stays in use', async () => {
+  const posts = [];
+  const page = await glancePage({ routing: routingServer(posts).reply });
+  const { element } = page;
+  const submit = async () => { await element('routing-form').onsubmit({ preventDefault() {} }); await settle(); };
+  const rows = element('routing-accounts').innerHTML;
+  assert.match(rows, /<label class="routing-check"><input type="checkbox" id="routing-use-aaaaaa01" data-use="aaaaaa01" checked aria-describedby="routing-note-aaaaaa01"> Use<\/label>/);
+  assert.match(rows, /id="routing-weight-aaaaaa01"[^>]*min="0"/);
+
+  setUse(page, 'bbbbbb02', false);
+  assert.deepEqual(routingNotes(page), ['100% of new conversations', 'Not in use, so it gets no conversations']);
+  assert.equal(element('routing-row-bbbbbb02').className, 'routing-account off');
+  assert.equal(element('routing-weight-bbbbbb02').disabled, true);
+  assert.equal(element('routing-status').textContent, 'Not saved yet');
+
+  // Turning the last one off is refused as soon as it's chosen, and Save sends nothing.
+  const stranded = 'Keep at least one ChatGPT account in use: with none, every request to it fails';
+  setUse(page, 'aaaaaa01', false);
+  assert.equal(element('routing-status').textContent, stranded);
+  assert.equal(element('routing-status').className.includes('warning'), true);
+  await submit();
+  assert.equal(element('routing-status').textContent, stranded);
+  setUse(page, 'aaaaaa01', true);
+  // So is weight 0 on the only account in use, in Weighted mode; other modes ignore weights.
+  typeWeight(page, 'aaaaaa01', '0');
+  assert.equal(element('routing-status').textContent, stranded);
+  element('routing-strategy').onchange({ target: { value: 'round-robin' } });
+  assert.equal(element('routing-status').textContent, 'Not saved yet');
+  assert.equal(routingNotes(page)[0], '100% of new conversations · a weight of 0 only counts in Weighted mode');
+  await submit();
+  assert.deepEqual(posts.at(-1).body, { strategy: 'round-robin', weights: { aaaaaa01: 0 }, enabled: { bbbbbb02: false } });
+  assert.equal(element('routing-meta').textContent, 'Round-robin · 1 account not in use · conversations stay on one account');
+
+  // Back on: weighted again, with the second account at weight 0, so it gets nothing new.
+  setUse(page, 'bbbbbb02', true);
+  element('routing-strategy').onchange({ target: { value: 'weighted-round-robin' } });
+  typeWeight(page, 'aaaaaa01', '2');
+  typeWeight(page, 'bbbbbb02', '0');
+  assert.deepEqual(routingNotes(page), ['100% of new conversations', 'Weight 0, so it gets no new conversations']);
+  await submit();
+  assert.deepEqual(posts.at(-1).body, { strategy: 'weighted-round-robin', weights: { aaaaaa01: 2, bbbbbb02: 0 }, enabled: { bbbbbb02: true } });
+  assert.equal(element('routing-meta').textContent, 'Weighted 2:0 · conversations stay on one account');
+  assert.equal(posts.length, 2);
 });

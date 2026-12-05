@@ -710,8 +710,15 @@
   .routing-account .name { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; font-size: 13px; font-weight: 500; color: var(--foreground); overflow-wrap: anywhere; }
   .routing-account .note { grid-column: 1; font-size: 12px; color: var(--muted-foreground); }
   .routing-account .note.warning { color: var(--warning-ink); }
-  .routing-weight { grid-column: 2; grid-row: 1 / span 2; display: flex; align-items: center; gap: 7px; }
+  .routing-account.off .name { color: var(--muted-foreground); }
+  .routing-controls { grid-column: 2; grid-row: 1 / span 2; display: flex; align-items: center; gap: 8px 16px; }
+  .routing-controls .routing-check { font-size: 12.5px; }
+  .routing-weight { display: flex; align-items: center; gap: 7px; }
   .routing-weight label { font-size: 12px; color: var(--muted-foreground); }
+  @media (max-width: 520px) {
+    .routing-account { grid-template-columns: minmax(0, 1fr); }
+    .routing-controls { grid-column: 1; grid-row: auto; margin-top: 6px; }
+  }
   .routing-save { margin-top: 12px; }
   .routing-save button { min-height: 30px; padding: 4px 11px; font-size: 12.5px; }
   .routing-save .settings-status { color: var(--muted-foreground); font-size: 12px; }
@@ -1831,7 +1838,8 @@
   // How CLIProxyAPI shares new conversations between the ChatGPT accounts signed in to it. The form keeps what's chosen
   // but not saved in `routingDraft`, so the minute-by-minute reload only redraws the inputs while nothing is pending.
   let routing = null; // the last reading; false when none has loaded
-  let routingDraft = null; // { strategy?, sessionAffinity?, weights: { <account id>: typed text } } while there are edits
+  // { strategy?, sessionAffinity?, weights: { <account id>: typed text }, enabled: { <account id>: boolean } } while there are edits
+  let routingDraft = null;
   let routingMessage = null; // after a save, until the next edit
   let routingRows = ''; // the account ids the rows were drawn for
   let routingModes = ''; // the modes the select was filled with
@@ -1844,35 +1852,56 @@
   // A reply the panel can draw: unavailable with its reason, or a reading with its modes and accounts.
   const routingReadable = (r) => r?.version === 1 && (r.available === false
     || (r.available === true && typeof r.strategy === 'string' && Array.isArray(r.strategies) && Array.isArray(r.accounts) && Number.isInteger(r.maxWeight)));
+  const PROVIDER_NAMES = { codex: 'ChatGPT', claude: 'Claude', gemini: 'Gemini', antigravity: 'Antigravity' };
   // What the form shows: the draft over the reading.
   function routingChosen() {
     const r = routing || {};
-    const weights = {};
-    for (const a of r.accounts || []) weights[a.id] = routingDraft?.weights?.[a.id] ?? String(a.weight);
-    return { strategy: routingDraft?.strategy ?? r.strategy, sessionAffinity: routingDraft?.sessionAffinity ?? r.sessionAffinity, weights };
+    const weights = {}, enabled = {};
+    for (const a of r.accounts || []) {
+      weights[a.id] = routingDraft?.weights?.[a.id] ?? String(a.weight);
+      enabled[a.id] = routingDraft?.enabled?.[a.id] ?? !a.disabled;
+    }
+    return { strategy: routingDraft?.strategy ?? r.strategy, sessionAffinity: routingDraft?.sessionAffinity ?? r.sessionAffinity, weights, enabled };
   }
-  // The share of new conversations each account gets in the chosen mode, among the accounts of its provider that are
-  // turned on. Null where it depends on more than the settings (fill first) or a weight isn't a valid number yet.
+  // A typed weight as a number, or null while it isn't a whole number in range.
+  const routingWeight = (text) => {
+    const t = String(text).trim(), n = t === '' ? NaN : Number(t);
+    return Number.isInteger(n) && n >= 0 && n <= routing.maxWeight ? n : null;
+  };
+  // Whether CLIProxyAPI could send a new conversation to the account with what's chosen: it's in use and, in Weighted
+  // mode, its weight is above 0. The server applies the same rule (cliproxy-routing.mjs).
+  const routingUsable = (a, chosen) => chosen.enabled[a.id] && (chosen.strategy !== 'weighted-round-robin' || routingWeight(chosen.weights[a.id]) !== 0);
+  // The providers that what's chosen leaves without a usable account, when the reading had one: every request to them
+  // would fail, so the change can't be saved.
+  function routingStranded(chosen) {
+    const saved = { strategy: routing.strategy, enabled: {}, weights: {} };
+    for (const a of routing.accounts) { saved.enabled[a.id] = !a.disabled; saved.weights[a.id] = String(a.weight); }
+    const has = (c) => new Set(routing.accounts.filter((a) => routingUsable(a, c)).map((a) => a.provider));
+    const now = has(chosen);
+    return [...has(saved)].filter((p) => !now.has(p)).map((p) => PROVIDER_NAMES[p] || p);
+  }
+  // The share of new conversations each account gets in the chosen mode, among the accounts of its provider in use.
+  // Missing where it depends on more than the settings (fill first) or a weight isn't a valid number yet.
   function routingShares(chosen) {
     const shares = {};
     if (chosen.strategy !== 'round-robin' && chosen.strategy !== 'weighted-round-robin') return shares;
-    const weightOf = (a) => {
-      if (chosen.strategy === 'round-robin') return 1;
-      const n = Number(chosen.weights[a.id]);
-      return Number.isInteger(n) && n >= 1 && n <= routing.maxWeight ? n : null;
-    };
-    const on = routing.accounts.filter((a) => !a.disabled);
+    const weightOf = (a) => (chosen.strategy === 'round-robin' ? 1 : routingWeight(chosen.weights[a.id]));
+    const on = routing.accounts.filter((a) => chosen.enabled[a.id]);
     for (const a of on) {
       const pool = on.filter((b) => b.provider === a.provider).map(weightOf);
-      if (pool.includes(null)) continue;
-      shares[a.id] = Math.round((weightOf(a) / pool.reduce((x, y) => x + y, 0)) * 100);
+      const total = pool.reduce((x, y) => x + y, 0);
+      if (pool.includes(null) || total === 0) continue;
+      shares[a.id] = Math.round((weightOf(a) / total) * 100);
     }
     return shares;
   }
-  function routingNote(a, share) {
-    if (a.disabled) return { text: 'Turned off in CLIProxyAPI, so it gets nothing', level: 'warning' };
+  function routingNote(a, share, chosen) {
+    if (!chosen.enabled[a.id]) return { text: 'Not in use, so it gets no conversations', level: '' };
     const parts = [];
-    if (share != null) parts.push(`${share}% of new conversations`);
+    const zero = routingWeight(chosen.weights[a.id]) === 0;
+    if (zero && chosen.strategy === 'weighted-round-robin') parts.push('Weight 0, so it gets no new conversations');
+    else if (share != null) parts.push(`${share}% of new conversations`);
+    if (zero && chosen.strategy !== 'weighted-round-robin') parts.push('a weight of 0 only counts in Weighted mode');
     if (a.needsSignIn) return { text: [...parts, 'needs signing in again in CLIProxyAPI'].join(' · '), level: 'warning' };
     if (a.resting) {
       const until = a.restAt && a.restAt > Date.now() ? ` until ${fmtClock(a.restAt)}` : '';
@@ -1880,18 +1909,22 @@
     }
     return { text: parts.join(' · ') || 'Ready', level: '' };
   }
-  // The changes from the reading to what the form shows, as the request body; `error` when a weight can't be sent.
+  // The changes from the reading to what the form shows, as the request body; `error` when they can't be sent.
   function routingChanges() {
     const chosen = routingChosen(), body = {};
     if (chosen.strategy !== routing.strategy) body.strategy = chosen.strategy;
     if (chosen.sessionAffinity !== routing.sessionAffinity) body.sessionAffinity = chosen.sessionAffinity;
     for (const a of routing.accounts) {
-      const text = String(chosen.weights[a.id]).trim(), n = text === '' ? NaN : Number(text);
-      if (!Number.isInteger(n) || n < 1 || n > routing.maxWeight) return { error: `Enter a whole number from 1 to ${routing.maxWeight} for ${a.label}` };
+      const n = routingWeight(chosen.weights[a.id]);
+      if (n === null) return { error: `Enter a whole number from 0 to ${routing.maxWeight} for ${a.label}` };
       if (n !== a.weight) (body.weights ||= {})[a.id] = n;
+      if (chosen.enabled[a.id] === a.disabled) (body.enabled ||= {})[a.id] = chosen.enabled[a.id];
     }
+    const stranded = routingStranded(chosen);
+    if (stranded.length) return { error: routingStrandedText(stranded) };
     return { body };
   }
+  const routingStrandedText = (stranded) => `Keep at least one ${stranded.join(' and ')} account in use: with none, every request to it fails`;
   function renderRouting() {
     const ok = routing?.available === true;
     const strategy = $('routing-strategy'), affinity = $('routing-affinity'), list = $('routing-accounts'), status = $('routing-status');
@@ -1926,30 +1959,39 @@
 
     const accounts = routing.accounts;
     const shares = routingShares(chosen);
+    const stranded = routingStranded(chosen);
     const providers = new Set(accounts.map((a) => a.provider));
     const ids = accounts.map((a) => a.id).join(' ');
     // Redraw the rows when the accounts change or nothing is pending; otherwise only their notes, so typing is kept.
     if (ids !== routingRows || !routingDraft) {
-      list.innerHTML = accounts.length ? accounts.map((a) => `<li class="routing-account">
+      list.innerHTML = accounts.length ? accounts.map((a) => `<li class="routing-account" id="routing-row-${a.id}">
           <div class="name">${esc(a.label)}${a.plan ? `<span class="plan">${esc(a.plan.replace(/^./, (c) => c.toUpperCase()))}</span>` : ''}${providers.size > 1 ? `<span class="badge">${esc(a.provider)}</span>` : ''}</div>
           <div class="note" id="routing-note-${a.id}"></div>
-          <div class="routing-weight"><label for="routing-weight-${a.id}">Weight</label><input class="routing-field" id="routing-weight-${a.id}" data-account="${a.id}" type="number" inputmode="numeric" min="1" max="${routing.maxWeight}" step="1" value="${esc(chosen.weights[a.id])}"></div>
+          <div class="routing-controls">
+            <label class="routing-check"><input type="checkbox" id="routing-use-${a.id}" data-use="${a.id}"${chosen.enabled[a.id] ? ' checked' : ''} aria-describedby="routing-note-${a.id}"> Use</label>
+            <span class="routing-weight"><label for="routing-weight-${a.id}">Weight</label><input class="routing-field" id="routing-weight-${a.id}" data-account="${a.id}" type="number" inputmode="numeric" min="0" max="${routing.maxWeight}" step="1" value="${esc(chosen.weights[a.id])}"${chosen.enabled[a.id] ? '' : ' disabled'}></span>
+          </div>
         </li>`).join('') : '<li class="routing-account"><div class="note">No accounts are signed in to CLIProxyAPI.</div></li>';
       routingRows = ids;
     }
     for (const a of accounts) {
-      const note = routingNote(a, shares[a.id]), el = $(`routing-note-${a.id}`);
+      const note = routingNote(a, shares[a.id], chosen), el = $(`routing-note-${a.id}`);
       el.className = `note ${note.level}`;
       el.textContent = note.text.replace(/^./, (c) => c.toUpperCase());
+      $(`routing-row-${a.id}`).className = `routing-account${chosen.enabled[a.id] ? '' : ' off'}`;
+      $(`routing-weight-${a.id}`).disabled = !chosen.enabled[a.id];
     }
 
-    const weighted = accounts.filter((a) => !a.disabled).map((a) => a.weight);
-    const ratio = routing.strategy === 'weighted-round-robin' && weighted.length > 1 ? ` ${weighted.join(':')}` : '';
-    $('routing-meta').textContent = `${routingModeLabel(routing.strategy)}${ratio} · ${routing.sessionAffinity ? 'conversations stay on one account' : 'every request routed on its own'}`;
+    const on = accounts.filter((a) => !a.disabled), off = accounts.length - on.length;
+    const ratio = routing.strategy === 'weighted-round-robin' && on.length > 1 ? ` ${on.map((a) => a.weight).join(':')}` : '';
+    $('routing-meta').textContent = [`${routingModeLabel(routing.strategy)}${ratio}`, off ? `${plural(off, 'account')} not in use` : '',
+      routing.sessionAffinity ? 'conversations stay on one account' : 'every request routed on its own'].filter(Boolean).join(' · ');
     const changes = routingDraft ? routingChanges() : null;
     const pending = changes && (changes.error || Object.keys(changes.body).length);
-    status.className = `settings-status ${routingMessage?.level || ''}`;
-    status.textContent = routingMessage ? routingMessage.text : pending ? 'Not saved yet' : 'CLIProxyAPI applies a change at once, without a restart';
+    // Leaving a provider without an account is said at once; a half-typed number only when Save is pressed.
+    const message = routingMessage || (routingDraft && stranded.length ? { text: routingStrandedText(stranded), level: 'warning' } : null);
+    status.className = `settings-status ${message?.level || ''}`;
+    status.textContent = message ? message.text : pending ? 'Not saved yet' : 'CLIProxyAPI applies a change at once, without a restart';
   }
   async function loadRouting() {
     try {
@@ -1964,7 +2006,7 @@
     renderRouting();
   }
   const routingEdited = (change) => {
-    routingDraft = { weights: {}, ...routingDraft, ...change };
+    routingDraft = { weights: {}, enabled: {}, ...routingDraft, ...change };
     routingMessage = null;
     renderRouting();
   };
@@ -1973,6 +2015,10 @@
   $('routing-accounts').oninput = (e) => {
     const id = e.target?.dataset?.account;
     if (id) routingEdited({ weights: { ...routingDraft?.weights, [id]: e.target.value } });
+  };
+  $('routing-accounts').onchange = (e) => {
+    const id = e.target?.dataset?.use;
+    if (id) routingEdited({ enabled: { ...routingDraft?.enabled, [id]: e.target.checked } });
   };
   $('routing-form').onsubmit = async (e) => {
     e.preventDefault();
