@@ -2081,7 +2081,7 @@
         what = `${esc(w.label)} <strong>${pctText(v.left)}</strong> left${when ? ` · ${esc(when)}` : ''}${st ? ` <span class="${st.cls}">${st.text}</span>` : ''}`;
       }
       // The same reading age the card shows instead of ● Live.
-      const age = a.stale ? a.fetchedAt : quotaError && !a.error ? readingAt(a) : null;
+      const age = a.stale ? a.fetchedAt : quotaError && !a.error ? readingAt(a) : tight?.w.readAt ?? null;
       return `<li class="glance-row"><div class="glance-who"><strong>${esc(a.name)}${a.plan ? ` ${esc(a.plan)}` : ''}</strong>${a.email ? ` · ${esc(a.email)}` : ''}</div>
         <div class="glance-what">${what}${age != null ? ` <span class="warning">◷ ${esc(ago(age))}</span>` : ''}</div></li>`;
     });
@@ -2150,18 +2150,20 @@
     }
     const left = Math.max(0, Math.min(100, 100 - used));
     const notStarted = !resetPassed && used <= 0 && toReset != null && w.windowSec && toReset >= w.windowSec - 120;
+    // A window kept from an earlier reading (readAt) gets no pace projection: its usage figure is older than now.
+    const readAt = Number.isFinite(w.readAt) ? w.readAt : null;
     let timeLeftPct = null, projectedLeft = null, runsOutIn = null;
     if (toReset != null && w.windowSec && !notStarted) {
       timeLeftPct = Math.max(0, Math.min(100, (toReset / w.windowSec) * 100));
       const elapsed = w.windowSec - toReset;
-      if (used > 0 && elapsed > w.windowSec * 0.02) {
+      if (used > 0 && readAt == null && elapsed > w.windowSec * 0.02) {
         const rate = used / elapsed;
         const proj = left - rate * toReset;
         if (proj < 0) runsOutIn = left / rate; else projectedLeft = proj;
       }
     }
     const level = left <= 10 ? 'critical' : left <= 30 ? 'warning' : null;
-    return { used, left, toReset, notStarted, resetPassed, timeLeftPct, projectedLeft, runsOutIn, level };
+    return { used, left, toReset, notStarted, resetPassed, timeLeftPct, projectedLeft, runsOutIn, level, readAt };
   }
 
   function statusLabel(v) {
@@ -2186,6 +2188,7 @@
     if (v.unknown) return { text: 'Usage unknown' };
     if (v.resetPassed) return { text: stale ? 'Estimated: reset since this reading' : 'Estimated. Refreshing…' };
     if (v.notStarted) return { text: 'Unused. The window starts when you send your first request.' };
+    if (v.readAt != null) return { text: `Last known reading · ${ago(v.readAt)}` };
     if (v.runsOutIn != null) return { text: `⚠ At this pace it runs out in ${fmtDur(v.runsOutIn)}, before the reset`, warn: true };
     if (v.projectedLeft != null) return { text: `At this pace, about ${Math.round(v.projectedLeft)}% left at reset` };
     return { text: '' };
@@ -2202,7 +2205,8 @@
     if (w.resetsAt && !v.notStarted) rows.push(['Resets', fmtFull(w.resetsAt)]);
     if (v.timeLeftPct != null) rows.push(['Time left', `${Math.round(v.timeLeftPct)}% of window`]);
     if (v.unknown) rows.push(['Reading', 'Usage unknown']);
-    if (a.stale) rows.push(['Reading', `from ${ago(a.fetchedAt)}`]);
+    if (w.readAt) rows.push(['Reading', `from ${ago(w.readAt)}: Google's backup quota list has no weekly limits`]);
+    else if (a.stale) rows.push(['Reading', `from ${ago(a.fetchedAt)}`]);
     return rows.map(([k, val]) => `<div><span class="k">${esc(k)}:</span> ${esc(val)}</div>`).join('');
   }
 
@@ -2312,7 +2316,7 @@
           <td class="num">${pctText(v.left)}</td>
           <td class="num">${pctText(v.used)}</td>
           <td>${esc(resetText(w, v) || '–')}</td>
-          <td>${st ? esc(st.text) : v.unknown ? 'Usage unknown' : 'OK'}${a.stale || (quotaError && !a.error) ? ` (reading from ${esc(ago(readingAt(a)))})` : ''}</td>
+          <td>${st ? esc(st.text) : v.unknown ? 'Usage unknown' : 'OK'}${w.readAt ? ` (reading from ${esc(ago(w.readAt))})` : a.stale || (quotaError && !a.error) ? ` (reading from ${esc(ago(readingAt(a)))})` : ''}</td>
         </tr>`;
       }),
     );

@@ -271,6 +271,29 @@ test('Antigravity renders grouped quotas and unknown reset cadence in cards, tab
   assert.ok(!winsOf(page.cards)[2].includes('class="pace"'));
 });
 
+test('Antigravity weekly windows kept from an earlier reading show when they were read and get no pace projection', async () => {
+  const kept = { readAt: NOW - 2 * 3600_000 };
+  const geminiWeekly = win('Gemini · Weekly', 43, 4 * 86400, WEEK);
+  const page = await renderQuotas(quotasOf(account('antigravity:a', [
+    { ...geminiWeekly, ...kept },
+    win('Claude & GPT (shared) · Weekly', 100, 302_400, WEEK, kept),
+    { id: 'claude-quota', label: 'Claude · Reported quota', usedPct: 0, resetsAt: null, windowSec: null, resetUnknown: true },
+  ], { provider: 'antigravity', name: 'Antigravity', plan: null, sources: ['T3 Code'], limitReached: true })));
+  const [gemini, claude, fresh] = winsOf(page.cards);
+  for (const w of [gemini, claude]) assert.ok(w.includes('Last known reading · 2h ago'), w);
+  assert.ok(!gemini.includes('At this pace'), gemini);
+  // The same window read just now does get one.
+  assert.match(page.run(`footText(view(${JSON.stringify(geminiWeekly)}, Date.now()), false).text`), /At this pace/);
+  assert.ok(claude.includes('Limit reached'), claude);
+  assert.ok(!fresh.includes('Last known reading'), fresh);
+  const rows = tableRowsOf(page.table);
+  assert.deepEqual(rows.map((r) => r.includes('(reading from 2h ago)')), [true, true, false]);
+  assert.ok(page.element('glance-capacity').innerHTML.includes('◷ 2h ago'));
+  const tip = page.run('tipHtml(data.accounts[0], data.accounts[0].windows[1], view(data.accounts[0].windows[1], Date.now()))');
+  assert.ok(tip.includes('from 2h ago: Google'), tip);
+  assert.ok(tip.includes('has no weekly limits'), tip);
+});
+
 test('Each card shows its provider logo, and two Antigravity cards keep their SVG ids apart', async () => {
   const antigravity = { provider: 'antigravity', name: 'Antigravity', plan: null };
   const page = await renderQuotas(quotasOf(

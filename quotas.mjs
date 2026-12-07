@@ -354,8 +354,8 @@ export function createQuotaCollector({
 } = {}) {
   const env = { home, authDir, codexHome, platform, fetchImpl, now };
   const profileCache = new Map();
-  const fetchAntigravity = createAntigravityCollector({ t3StateDir, fetchImpl, now, platform });
   let lastGood = (lastGoodFile && readJson(lastGoodFile)) || {};
+  const fetchAntigravity = createAntigravityCollector({ t3StateDir, fetchImpl, now, platform, previous: (id) => lastGood[id] });
   // Written atomically (tmp file + rename) and private, since it holds account emails. A failed save
   // only loses the fallback for the next restart, so it's logged and the live readings are still served.
   function saveLastGood() {

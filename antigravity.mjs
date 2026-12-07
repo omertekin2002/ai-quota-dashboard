@@ -108,10 +108,24 @@ export function antigravityModelWindows(response) {
   return mergeWindows([windows]);
 }
 
+// Google's model list has no weekly limits, so a fallback reading would drop them, the Claude & GPT one included.
+// Usage only rises until a window resets, so the last reading that had them still holds the least that's used:
+// keep its weekly windows until they reset, each marked with when it was read (readAt).
+export function withLastWeeklyWindows(windows, previous, at) {
+  const have = new Set(windows.map((w) => w.id));
+  const kept = list(previous?.windows)
+    .filter((w) => w?.windowSec === DURATIONS.weekly && !have.has(w.id) && Number.isFinite(w.usedPct)
+      && Number.isFinite(w.resetsAt) && w.resetsAt > at)
+    .map((w) => ({ ...w, readAt: Number.isFinite(w.readAt) ? w.readAt : previous.fetchedAt }))
+    .filter((w) => Number.isFinite(w.readAt));
+  return mergeWindows([windows, kept]);
+}
+
 // The options also allow short timeouts in tests. All destinations are fixed, including
 // OAuth: token_uri and other URLs in credential files are never followed.
+// `previous(id)` returns an account's last successful reading, if any.
 export function createAntigravityCollector({ t3StateDir, fetchImpl = fetch, now = Date.now,
-  platform = process.platform, requestTimeoutMs = 10_000, accountTimeoutMs = 30_000 }) {
+  platform = process.platform, requestTimeoutMs = 10_000, accountTimeoutMs = 30_000, previous = () => null }) {
   const accessTokens = new Map();
   async function request(url, init, signal) {
     const controller = new AbortController();
@@ -177,6 +191,8 @@ export function createAntigravityCollector({ t3StateDir, fetchImpl = fetch, now 
       if (!result.windows.some((w) => w.usedPct != null)) {
         const fallback = await query('fetchAvailableModels', antigravityModelWindows);
         result = { windows: fallback.windows, error: fallback.error || result.error };
+        // Only alongside fresh figures: with none, the whole card shows its last reading as stale instead.
+        if (result.windows.some((w) => w.usedPct != null)) result.windows = withLastWeeklyWindows(result.windows, previous(base.id), now());
       }
       if (!result.windows.some((w) => w.usedPct != null)) throw result.error || new Error('No quota data');
       return { ...base, windows: result.windows, limitReached: result.windows.some((w) => w.usedPct >= 100) };

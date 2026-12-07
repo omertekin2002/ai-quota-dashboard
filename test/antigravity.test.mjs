@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { antigravityCredentials, antigravitySummaryWindows, antigravityModelWindows, createAntigravityCollector } from '../antigravity.mjs';
+import { antigravityCredentials, antigravitySummaryWindows, antigravityModelWindows, createAntigravityCollector, withLastWeeklyWindows } from '../antigravity.mjs';
 import { createQuotaCollector } from '../quotas.mjs';
 
 const NOW = Date.UTC(2026, 10, 3, 14);
@@ -199,6 +199,54 @@ test('falls back to model quotas only when the summary has no usable figures', a
   assert.equal(account.windows[0].usedPct, 60);
   assert.equal(account.windows[0].windowSec, null);
   assert.equal(calls.filter((c) => c.url.includes('fetchAvailableModels')).length, 1);
+});
+
+test('a fallback reading keeps the last weekly windows until they reset, marked with when they were read', () => {
+  const fresh = [{ id: 'gemini-quota', label: 'Gemini · Reported quota', usedPct: 100, resetsAt: NOW + 3000_000, windowSec: null, resetUnknown: true }];
+  const weekly = (id, usedPct, resetsAt, extra = {}) => ({ id, label: id, usedPct, resetsAt, windowSec: 604800, ...extra });
+  const previous = { fetchedAt: NOW - 600_000, windows: [
+    weekly('3p-weekly', 100, NOW + 3 * 86400_000),
+    weekly('gemini-weekly', 43, NOW + 5 * 86400_000, { readAt: NOW - 7200_000 }), // kept twice: keeps its first time
+    weekly('reset', 50, NOW), weekly('unknown', null, NOW + 86400_000), weekly('no-reset', 0, null),
+    { id: 'gemini-5h', label: 'Gemini · 5-hour', usedPct: 100, resetsAt: NOW + 3000_000, windowSec: 18000 },
+    weekly('gemini-quota', 10, NOW + 86400_000), // a fresh figure always wins
+  ] };
+  const windows = withLastWeeklyWindows(fresh, previous, NOW);
+  assert.deepEqual(windows.map((w) => [w.id, w.usedPct, w.readAt]),
+    [['3p-weekly', 100, NOW - 600_000], ['gemini-weekly', 43, NOW - 7200_000], ['gemini-quota', 100, undefined]]);
+  assert.deepEqual(withLastWeeklyWindows(fresh, null, NOW), fresh);
+  // Without a reading time, only a window that carries its own is kept.
+  assert.deepEqual(withLastWeeklyWindows(fresh, { windows: previous.windows }, NOW).map((w) => w.id), ['gemini-weekly', 'gemini-quota']);
+});
+
+test('when only the model list answers, the card keeps the Claude & GPT weekly limit until it resets, even after a restart', async (t) => {
+  const f = await fixture(t); await f.profile();
+  let clock = NOW; let summaryDown = false; let modelsDown = false;
+  const reset = NOW + 3 * 86400_000;
+  const { fetchImpl } = upstream((url) => url.includes('retrieveUserQuotaSummary')
+    ? summaryDown ? new Response('', { status: 503 })
+      : summary(bucket('3p-weekly', 0, 'weekly', { resetTime: new Date(reset).toISOString() }), bucket('gemini-5h', 0.5))
+    : modelsDown ? new Response('', { status: 503 })
+      : { models: { 'claude-opus': { modelProvider: 'MODEL_PROVIDER_ANTHROPIC', quotaInfo: { remainingFraction: 1 } } } });
+  const opts = { ...f, fetchImpl, now: () => clock };
+  const collect = createQuotaCollector(opts);
+  await collect(true);
+  summaryDown = true; clock += 20_000;
+  const restarted = createQuotaCollector(opts);
+  for (const get of [collect, restarted]) {
+    const a = (await get(true)).accounts[0];
+    assert.equal(a.stale, undefined);
+    assert.equal(a.error, undefined);
+    assert.deepEqual(a.windows.map((w) => [w.id, w.usedPct, w.resetsAt, w.readAt]),
+      [['3p-weekly', 100, reset, NOW], ['claude-quota', 0, null, undefined]]);
+    assert.equal(a.limitReached, true);
+  }
+  clock = reset; // Past its reset the old figure says nothing, so it's dropped.
+  assert.deepEqual((await collect(true)).accounts[0].windows.map((w) => w.id), ['claude-quota']);
+  modelsDown = true; clock += 20_000; // With no fresh figures the whole card shows its last reading as stale.
+  const down = (await collect(true)).accounts[0];
+  assert.equal(down.stale, true);
+  assert.deepEqual(down.windows.map((w) => w.id), ['claude-quota']);
 });
 
 test('collection retains last-good readings on malformed quota responses, including after a restart', async (t) => {
