@@ -4,7 +4,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-const ENDPOINTS = ['https://daily-cloudcode-pa.googleapis.com', 'https://cloudcode-pa.googleapis.com'];
+// The Antigravity IDE and the CLI that T3 runs both use this endpoint, so its figures match the IDE.
+// cloudcode-pa.googleapis.com keeps a separate Gemini quota pool with its own usage and resets: never
+// read it as a fallback or merge it in, or the cards mix windows from two different pools.
+const ENDPOINT = 'https://daily-cloudcode-pa.googleapis.com';
 const DURATIONS = { '5h': 18000, weekly: 604800 };
 const LOGIN_ERROR = 'Google login expired or was revoked. Sign in to Antigravity again in T3 Code.';
 const digest = (s) => crypto.createHash('sha256').update(s).digest('hex');
@@ -95,7 +98,11 @@ export function antigravityModelWindows(response) {
     for (const [key, suffix, label, duration] of [
       ['quotaInfo', 'quota', 'Reported quota', null], ['weeklyQuotaInfo', 'weekly', 'Weekly', 604800],
     ]) {
-      if (model[key]) windows.push(window(`${family.toLowerCase()}-${suffix}`, `${family} · ${label}`, model[key], duration));
+      const quota = model[key];
+      if (!quota) continue;
+      // Google leaves out a zero remainingFraction here: a used-up model reports only its reset time.
+      const reported = quota.remainingFraction === undefined && time(quota.resetTime) != null ? { ...quota, remainingFraction: 0 } : quota;
+      windows.push(window(`${family.toLowerCase()}-${suffix}`, `${family} · ${label}`, reported, duration));
     }
   }
   return mergeWindows([windows]);
@@ -156,17 +163,15 @@ export function createAntigravityCollector({ t3StateDir, fetchImpl = fetch, now 
       }
       base.email = cached.email;
       const query = async (operation, parse) => {
-        const responses = await Promise.allSettled(ENDPOINTS.map(async (endpoint) => {
+        try {
           const requestedAt = now();
-          const data = await request(`${endpoint}/v1internal:${operation}`, {
+          const data = await request(`${ENDPOINT}/v1internal:${operation}`, {
             method: 'POST', headers: { Authorization: `Bearer ${cached.token}`, 'Content-Type': 'application/json',
               'User-Agent': `antigravity/hub/2.24.0 (aidev_client; os_type=${platform}; arch=${process.arch}; cl=963137146)` },
             body: JSON.stringify(cred.project ? { project: cred.project } : {}),
           }, signal);
-          return parse(data, requestedAt);
-        }));
-        const windows = mergeWindows(responses.filter((r) => r.status === 'fulfilled').map((r) => r.value));
-        return { windows, error: responses.find((r) => r.status === 'rejected')?.reason };
+          return { windows: parse(data, requestedAt) };
+        } catch (error) { return { windows: [], error }; }
       };
       let result = await query('retrieveUserQuotaSummary', antigravitySummaryWindows);
       if (!result.windows.some((w) => w.usedPct != null)) {

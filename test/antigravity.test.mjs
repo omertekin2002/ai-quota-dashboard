@@ -44,6 +44,7 @@ function upstream(handler = () => summary(bucket('gemini-5h'))) {
     }
     if (url === 'https://www.googleapis.com/oauth2/v2/userinfo') return Response.json({ id: 'google-user', email: 'agy@example.com' });
     assert.ok(['daily-cloudcode-pa.googleapis.com', 'cloudcode-pa.googleapis.com'].includes(new URL(url).hostname));
+    if (new URL(url).hostname !== 'daily-cloudcode-pa.googleapis.com') calls.otherPool = true;
     assert.equal(init.method, 'POST');
     assert.deepEqual(JSON.parse(init.body), { project: 'project-one' });
     assert.match(init.headers.Authorization, /^Bearer PRIVATE-ACCESS-/);
@@ -119,23 +120,46 @@ test('legacy quotas keep the most-used model per family without inventing a cade
   assert.deepEqual(antigravityModelWindows({ models: [] }), []);
 });
 
-test('merges Google endpoints conservatively and reuses renewed tokens without writing credentials', async (t) => {
+test('legacy quotas read a used-up model that reports only its reset time as 0% left', () => {
+  const resetTime = new Date(NOW + 3300_000).toISOString();
+  // As seen live: Google omits remainingFraction when it is zero, leaving just the reset time.
+  const [exhausted] = antigravityModelWindows({ models: {
+    'gemini-4-neon-high': { modelProvider: 'MODEL_PROVIDER_GOOGLE', quotaInfo: { resetTime } },
+    tab_flash_lite_preview: { modelProvider: 'MODEL_PROVIDER_GOOGLE', quotaInfo: { remainingFraction: 1 } },
+  } });
+  assert.equal(exhausted.usedPct, 100);
+  assert.equal(exhausted.resetsAt, NOW + 3300_000);
+  for (const quotaInfo of [{}, { resetTime: 'invalid' }, { resetTime, remainingFraction: null }, { resetTime, remainingFraction: '0.5' }]) {
+    assert.equal(antigravityModelWindows({ models: { 'gemini-x': { quotaInfo } } })[0].usedPct, null);
+  }
+});
+
+test('reads only the quota pool the Antigravity IDE shows and reuses renewed tokens without writing credentials', async (t) => {
   let clock = NOW;
   const f = await fixture(t);
   const file = await f.profile();
   await f.profile('copy');
   const original = await readFile(file, 'utf8');
-  const { fetchImpl, calls } = upstream((url) => summary(bucket('gemini-5h', url.includes('daily-') ? 0.9 : 0.6),
-    bucket('gemini-weekly', 0.8, 'weekly')));
+  // As seen live: cloudcode-pa.googleapis.com has a separate Gemini pool, busier on one window and idle on the
+  // other, with its own resets. Mixing the two once showed 27% weekly left while the IDE showed 57%.
+  const daily = { weekly: new Date(NOW + 5 * 86400_000).toISOString(), fiveHour: new Date(NOW + 3300_000).toISOString() };
+  const { fetchImpl, calls } = upstream((url) => url.includes('daily-')
+    ? summary(bucket('gemini-5h', 0, '5h', { resetTime: daily.fiveHour }), bucket('gemini-weekly', 0.57, 'weekly', { resetTime: daily.weekly }))
+    : summary(bucket('gemini-5h', 1), bucket('gemini-weekly', 0.27, 'weekly')));
   const collect = createAntigravityCollector({ ...f, fetchImpl, now: () => clock });
   const [account] = await collect();
-  assert.equal(account.windows.find((w) => w.id === 'gemini-5h').usedPct, 40);
+  const byId = Object.fromEntries(account.windows.map((w) => [w.id, w]));
+  assert.equal(byId['gemini-5h'].usedPct, 100);
+  assert.equal(byId['gemini-5h'].resetsAt, Date.parse(daily.fiveHour));
+  assert.equal(Math.round(100 - byId['gemini-weekly'].usedPct), 57);
+  assert.equal(byId['gemini-weekly'].resetsAt, Date.parse(daily.weekly));
+  assert.ok(!calls.otherPool);
   assert.equal(account.email, 'agy@example.com');
   assert.equal(account.name, 'Antigravity');
   assert.equal(account.plan, null);
   assert.equal((await collect()).length, 1);
   assert.equal(calls.filter((c) => c.url.endsWith('/token')).length, 1);
-  assert.equal(calls.filter((c) => c.url.includes('retrieveUserQuotaSummary')).length, 4);
+  assert.equal(calls.filter((c) => c.url.includes('retrieveUserQuotaSummary')).length, 2);
   clock += 3540_000; // Refresh once the access token is within one minute of expiry.
   await collect();
   assert.equal(calls.filter((c) => c.url.endsWith('/token')).length, 2);
@@ -145,14 +169,26 @@ test('merges Google endpoints conservatively and reuses renewed tokens without w
   for (const secret of [token.client_secret, token.refresh_token, 'PRIVATE-ACCESS']) assert.ok(!output.includes(secret));
 });
 
-test('an unavailable endpoint or optional profile lookup does not lose usable quotas', async (t) => {
+test('a failed summary or optional profile lookup falls back to model quotas, never the other pool', async (t) => {
   const f = await fixture(t); await f.profile();
-  const { fetchImpl } = upstream((url) => url.includes('daily-') ? new Response('', { status: 503 }) : summary(bucket('gemini-5h')));
+  const { fetchImpl, calls } = upstream((url) => !url.includes('daily-') ? summary(bucket('gemini-5h', 0.1))
+    : url.includes('retrieveUserQuotaSummary') ? new Response('', { status: 503 })
+    : { models: { 'gemini-pro': { quotaInfo: { remainingFraction: 0.75 } } } });
   const [account] = await createAntigravityCollector({ ...f, fetchImpl: (url, init) => url.endsWith('/userinfo')
     ? Promise.reject(new Error('Profile offline')) : fetchImpl(url, init) })();
   assert.equal(account.error, undefined);
   assert.equal(account.email, null);
   assert.equal(account.windows[0].usedPct, 25);
+  assert.ok(!calls.otherPool);
+});
+
+test('an unavailable quota endpoint is an error, so the last good reading shows as stale', async (t) => {
+  const f = await fixture(t); await f.profile();
+  const { fetchImpl, calls } = upstream((url) => url.includes('daily-') ? new Response('', { status: 503 }) : summary(bucket('gemini-5h')));
+  const [account] = await createAntigravityCollector({ ...f, fetchImpl })();
+  assert.match(account.error, /Could not read Antigravity quotas/);
+  assert.ok(!account.windows);
+  assert.ok(!calls.otherPool);
 });
 
 test('falls back to model quotas only when the summary has no usable figures', async (t) => {
@@ -162,7 +198,7 @@ test('falls back to model quotas only when the summary has no usable figures', a
   const [account] = await createAntigravityCollector({ ...f, fetchImpl })();
   assert.equal(account.windows[0].usedPct, 60);
   assert.equal(account.windows[0].windowSec, null);
-  assert.equal(calls.filter((c) => c.url.includes('fetchAvailableModels')).length, 2);
+  assert.equal(calls.filter((c) => c.url.includes('fetchAvailableModels')).length, 1);
 });
 
 test('collection retains last-good readings on malformed quota responses, including after a restart', async (t) => {
