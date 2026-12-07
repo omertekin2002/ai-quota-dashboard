@@ -277,7 +277,7 @@ test('Antigravity weekly windows kept from an earlier reading show when they wer
   const page = await renderQuotas(quotasOf(account('antigravity:a', [
     { ...geminiWeekly, ...kept },
     win('Claude & GPT (shared) · Weekly', 100, 302_400, WEEK, kept),
-    { id: 'claude-quota', label: 'Claude · Reported quota', usedPct: 0, resetsAt: null, windowSec: null, resetUnknown: true },
+    { id: 'claude-quota', label: 'Claude · Reported quota', usedPct: 0, resetsAt: null, windowSec: null, resetUnknown: true, idle: true },
   ], { provider: 'antigravity', name: 'Antigravity', plan: null, sources: ['T3 Code'], limitReached: true })));
   const [gemini, claude, fresh] = winsOf(page.cards);
   for (const w of [gemini, claude]) assert.ok(w.includes('Last known reading · 2h ago'), w);
@@ -286,6 +286,8 @@ test('Antigravity weekly windows kept from an earlier reading show when they wer
   assert.match(page.run(`footText(view(${JSON.stringify(geminiWeekly)}, Date.now()), false).text`), /At this pace/);
   assert.ok(claude.includes('Limit reached'), claude);
   assert.ok(!fresh.includes('Last known reading'), fresh);
+  // An unused model's quota has no running window: no countdown and no "unavailable".
+  assert.ok(fresh.includes('starts on first use') && !fresh.includes('Reset time unavailable'), fresh);
   const rows = tableRowsOf(page.table);
   assert.deepEqual(rows.map((r) => r.includes('(reading from 2h ago)')), [true, true, false]);
   assert.ok(page.element('glance-capacity').innerHTML.includes('◷ 2h ago'));

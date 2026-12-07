@@ -86,7 +86,7 @@ export function antigravitySummaryWindows(summary, requestedAt = Date.now()) {
   return mergeWindows([windows]);
 }
 
-export function antigravityModelWindows(response) {
+export function antigravityModelWindows(response, requestedAt = Date.now()) {
   const windows = [];
   if (!response?.models || typeof response.models !== 'object' || Array.isArray(response.models)) return windows;
   for (const [id, model] of Object.entries(response.models)) {
@@ -102,7 +102,14 @@ export function antigravityModelWindows(response) {
       if (!quota) continue;
       // Google leaves out a zero remainingFraction here: a used-up model reports only its reset time.
       const reported = quota.remainingFraction === undefined && time(quota.resetTime) != null ? { ...quota, remainingFraction: 0 } : quota;
-      windows.push(window(`${family.toLowerCase()}-${suffix}`, `${family} · ${label}`, reported, duration));
+      const w = window(`${family.toLowerCase()}-${suffix}`, `${family} · ${label}`, reported, duration);
+      // As in the summary, an unused quota gets a moving reset of now plus a window length (Claude's idle
+      // 5-hour bucket, for one). It isn't a running window: no countdown, and the page says it starts on first use.
+      if (reported.remainingFraction === 1 && w.resetsAt != null
+        && Object.values(DURATIONS).some((d) => Math.abs(w.resetsAt - requestedAt - d * 1000) <= 60_000)) {
+        Object.assign(w, { resetsAt: null, idle: true });
+      }
+      windows.push(w);
     }
   }
   return mergeWindows([windows]);

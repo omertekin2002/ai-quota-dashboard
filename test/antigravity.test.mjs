@@ -201,6 +201,20 @@ test('falls back to model quotas only when the summary has no usable figures', a
   assert.equal(calls.filter((c) => c.url.includes('fetchAvailableModels')).length, 1);
 });
 
+test('legacy quotas give an unused model\'s moving reset no countdown, but keep real resets', () => {
+  const at = (sec) => new Date(NOW + sec * 1000).toISOString();
+  const read = (quotaInfo, extra = {}) => antigravityModelWindows({ models: { 'claude-opus': { modelProvider: 'MODEL_PROVIDER_ANTHROPIC', quotaInfo, ...extra } } }, NOW)
+    .map((w) => [w.id, w.usedPct, w.resetsAt, w.idle]);
+  // As seen live: Claude's idle 5-hour bucket, reset now + 5h, and the same a little after the request.
+  assert.deepEqual(read({ remainingFraction: 1, resetTime: at(18000) }), [['claude-quota', 0, null, true]]);
+  assert.deepEqual(read({ remainingFraction: 1, resetTime: at(18030) }), [['claude-quota', 0, null, true]]);
+  assert.deepEqual(read({ remainingFraction: 1 }, { weeklyQuotaInfo: { remainingFraction: 1, resetTime: at(604800) } }),
+    [['claude-weekly', 0, null, true], ['claude-quota', 0, null, undefined]]);
+  // A used quota, or an unused one with a fixed reset, keeps its countdown.
+  assert.deepEqual(read({ remainingFraction: 0.75, resetTime: at(18000) }), [['claude-quota', 25, NOW + 18000_000, undefined]]);
+  assert.deepEqual(read({ remainingFraction: 1, resetTime: at(7200) }), [['claude-quota', 0, NOW + 7200_000, undefined]]);
+});
+
 test('a fallback reading keeps the last weekly windows until they reset, marked with when they were read', () => {
   const fresh = [{ id: 'gemini-quota', label: 'Gemini · Reported quota', usedPct: 100, resetsAt: NOW + 3000_000, windowSec: null, resetUnknown: true }];
   const weekly = (id, usedPct, resetsAt, extra = {}) => ({ id, label: id, usedPct, resetsAt, windowSec: 604800, ...extra });
@@ -227,7 +241,8 @@ test('when only the model list answers, the card keeps the Claude & GPT weekly l
     ? summaryDown ? new Response('', { status: 503 })
       : summary(bucket('3p-weekly', 0, 'weekly', { resetTime: new Date(reset).toISOString() }), bucket('gemini-5h', 0.5))
     : modelsDown ? new Response('', { status: 503 })
-      : { models: { 'claude-opus': { modelProvider: 'MODEL_PROVIDER_ANTHROPIC', quotaInfo: { remainingFraction: 1 } } } });
+      : { models: { 'claude-opus': { modelProvider: 'MODEL_PROVIDER_ANTHROPIC',
+        quotaInfo: { remainingFraction: 1, resetTime: new Date(clock + 18000_000).toISOString() } } } });
   const opts = { ...f, fetchImpl, now: () => clock };
   const collect = createQuotaCollector(opts);
   await collect(true);

@@ -2177,7 +2177,7 @@
   function resetText(w, v) {
     if (v.resetPassed) return 'reset since last reading';
     if (v.notStarted) return 'starts on first use';
-    if (v.toReset == null) return w.resetUnknown ? 'Reset time unavailable' : w.windowSec ? '' : 'resets with billing cycle';
+    if (v.toReset == null) return w.idle ? 'starts on first use' : w.resetUnknown ? 'Reset time unavailable' : w.windowSec ? '' : 'resets with billing cycle';
     return `resets in ${fmtDur(v.toReset)} · ${fmtClock(w.resetsAt)}`;
   }
 
