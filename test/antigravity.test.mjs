@@ -26,7 +26,18 @@ async function fixture(t) {
     await writeFile(path.join(dir, 'settings.json'), JSON.stringify({ auth: { type } }));
     return file;
   }
-  return { home, t3StateDir, profile, now: () => NOW, lastGoodFile: path.join(home, 'last-good.json') };
+  async function oauthProfile(name = 'profile-oauth', value = {
+    token: { access_token: 'PRIVATE-OAUTH-ACCESS', refresh_token: 'PRIVATE-OAUTH-REFRESH', expiry: new Date(NOW + 3600_000).toISOString() },
+    auth_method: 'consumer', id_token_email: 'second@example.com',
+  }, type = 'oauth-personal') {
+    const dir = path.join(t3StateDir, 'providers', 'antigravity', name, 'antigravity-acp');
+    await mkdir(dir, { recursive: true });
+    const file = path.join(dir, 'antigravity-oauth-token');
+    await writeFile(file, typeof value === 'string' ? value : JSON.stringify(value));
+    await writeFile(path.join(dir, 'settings.json'), JSON.stringify({ auth: { type } }));
+    return file;
+  }
+  return { home, t3StateDir, profile, oauthProfile, now: () => NOW, lastGoodFile: path.join(home, 'last-good.json') };
 }
 
 function upstream(handler = () => summary(bucket('gemini-5h'))) {
@@ -323,4 +334,158 @@ test('bad credential files yield a useful error without making requests', async 
   const [account] = await createAntigravityCollector({ ...f, fetchImpl: () => assert.fail('No requests expected') })();
   assert.match(account.error, /Could not read the saved Antigravity login/);
   assert.ok(!account.windows);
+});
+
+test('discovers antigravity-oauth-token profiles, prefers them over legacy acp_token.json, and shares the OAuth client', async (t) => {
+  const f = await fixture(t);
+  await f.profile('profile-a');
+  await f.oauthProfile('profile-a', {
+    token: { access_token: 'DISK-ACCESS-1', refresh_token: 'OAUTH-REFRESH-1', expiry: new Date(NOW + 3600_000).toISOString() },
+    auth_method: 'consumer', id_token_email: 'first@example.com',
+  });
+  await f.oauthProfile('profile-b', {
+    token: { access_token: 'DISK-ACCESS-2', refresh_token: 'OAUTH-REFRESH-2', expiry: new Date(NOW + 3600_000).toISOString() },
+    auth_method: 'consumer', id_token_email: 'second@example.com',
+  });
+  await f.oauthProfile('profile-b-copy', {
+    token: { access_token: 'DISK-ACCESS-2-OTHER', refresh_token: 'OAUTH-REFRESH-2', expiry: new Date(NOW + 3600_000).toISOString() },
+    auth_method: 'consumer', id_token_email: 'second@example.com',
+  });
+  await f.oauthProfile('enterprise', {
+    token: { access_token: 'ENT-ACCESS', refresh_token: 'ENT-REFRESH', expiry: new Date(NOW + 3600_000).toISOString() },
+    id_token_email: 'ent@example.com',
+  }, 'oauth-business');
+  await f.oauthProfile('broken-oauth', '{not json');
+  const creds = antigravityCredentials(f.t3StateDir);
+  assert.equal(creds.length, 3);
+  const valid = creds.filter((c) => c.token);
+  assert.equal(valid.length, 2);
+  assert.deepEqual(valid.map((c) => c.email).sort(), ['first@example.com', 'second@example.com']);
+  for (const c of valid) {
+    assert.equal(c.token.client_id, token.client_id);
+    assert.equal(c.token.client_secret, token.client_secret);
+  }
+});
+
+test('antigravity-oauth-token uses the saved access token directly, then renews in memory via a sibling OAuth client', async (t) => {
+  let clock = NOW;
+  const f = await fixture(t);
+  await f.profile('profile-a');
+  const oauthFile = await f.oauthProfile('profile-b', {
+    token: { access_token: 'PRIVATE-DISK-ACCESS', refresh_token: 'PRIVATE-OAUTH-REFRESH', expiry: new Date(NOW + 3600_000).toISOString() },
+    auth_method: 'consumer', id_token_email: 'second@example.com',
+  });
+  const original = await readFile(oauthFile, 'utf8');
+  const calls = [];
+  let rejectDisk = false;
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, auth: init.headers?.Authorization, body: init.body });
+    if (url === 'https://oauth2.googleapis.com/token') {
+      const rt = init.body.get('refresh_token');
+      assert.equal(init.body.get('client_id'), token.client_id);
+      assert.equal(init.body.get('client_secret'), token.client_secret);
+      return Response.json({ access_token: `RENEWED-${rt}`, expires_in: 3600 });
+    }
+    if (url === 'https://www.googleapis.com/oauth2/v2/userinfo') return Response.json({ email: 'first@example.com' });
+    if (rejectDisk && init.headers.Authorization === 'Bearer PRIVATE-DISK-ACCESS') return new Response('', { status: 401 });
+    return Response.json(summary(bucket('gemini-5h', init.headers.Authorization.includes('OAUTH') || init.headers.Authorization === 'Bearer PRIVATE-DISK-ACCESS' ? 0.9 : 0.4)));
+  };
+  const collect = createAntigravityCollector({ ...f, fetchImpl, now: () => clock });
+  const accounts = await collect();
+  assert.equal(accounts.length, 2);
+  const second = accounts.find((a) => a.email === 'second@example.com');
+  assert.equal(Math.round(second.windows[0].usedPct), 10);
+  // First call used the saved disk access token and id_token_email directly — no /token or /userinfo for profile-b.
+  assert.equal(calls.filter((c) => c.url.endsWith('/token') && c.body.get('refresh_token') === 'PRIVATE-OAUTH-REFRESH').length, 0);
+  assert.equal(calls.filter((c) => c.url.endsWith('/userinfo')).length, 1);
+
+  // When the saved access token nears expiry, profile-b renews in memory without writing to disk.
+  clock += 3540_000;
+  const renewed = (await collect()).find((a) => a.email === 'second@example.com');
+  assert.equal(renewed.id, second.id);
+  assert.equal(Math.round(renewed.windows[0].usedPct), 10);
+  assert.equal(calls.filter((c) => c.url.endsWith('/token') && c.body.get('refresh_token') === 'PRIVATE-OAUTH-REFRESH').length, 1);
+  assert.equal(await readFile(oauthFile, 'utf8'), original);
+
+  // Rotating only the disk access token keeps the same account id; switching refresh_token changes it.
+  await writeFile(oauthFile, JSON.stringify({
+    token: { access_token: 'PRIVATE-DISK-ACCESS-NEW', refresh_token: 'PRIVATE-OAUTH-REFRESH', expiry: new Date(clock + 7200_000).toISOString() },
+    auth_method: 'consumer', id_token_email: 'second@example.com',
+  }));
+  const rotated = (await collect()).find((a) => a.email === 'second@example.com');
+  assert.equal(rotated.id, second.id);
+
+  // A disk access token rejected early with 401 triggers one refresh and succeeds.
+  const collect2 = createAntigravityCollector({ ...f, fetchImpl, now: () => NOW });
+  await writeFile(oauthFile, original);
+  rejectDisk = true;
+  const recovered = (await collect2()).find((a) => a.email === 'second@example.com');
+  assert.equal(recovered.error, undefined);
+  assert.equal(Math.round(recovered.windows[0].usedPct), 10);
+
+  const output = JSON.stringify(accounts);
+  for (const secret of [token.client_secret, token.refresh_token, 'PRIVATE-DISK-ACCESS', 'PRIVATE-OAUTH-REFRESH']) {
+    assert.ok(!output.includes(secret));
+  }
+});
+
+test('standalone antigravity-oauth-token without acp_token.json works until expiry, keeps last-good stale, and recovers on disk update', async (t) => {
+  let clock = NOW;
+  const f = await fixture(t);
+  const file = await f.oauthProfile('only-oauth', {
+    token: { access_token: 'STANDALONE-ACCESS', refresh_token: 'STANDALONE-REFRESH', expiry: new Date(NOW + 600_000).toISOString() },
+    auth_method: 'consumer',
+  });
+  const fetchImpl = async (url, init) => {
+    if (url === 'https://www.googleapis.com/oauth2/v2/userinfo') return Response.json({ email: 'solo@example.com' });
+    if (url.endsWith('/token')) assert.fail('No OAuth refresh expected without client credentials');
+    assert.equal(init.headers.Authorization, 'Bearer STANDALONE-ACCESS');
+    return Response.json(summary(bucket('gemini-5h', 0.8)));
+  };
+  const collect = createQuotaCollector({ ...f, fetchImpl, now: () => clock });
+  const first = (await collect(true)).accounts[0];
+  assert.equal(first.email, 'solo@example.com');
+  assert.equal(Math.round(first.windows[0].usedPct), 20);
+
+  // Once expired, no request is sent and the card shows its last reading as stale.
+  clock += 600_000;
+  const expired = (await collect(true)).accounts[0];
+  assert.equal(expired.stale, true);
+  assert.equal(expired.id, first.id);
+  assert.match(expired.error, /Use this account in T3 Code to refresh it/);
+
+  // Once T3 writes a fresh access token to disk, live readings resume under the same account id.
+  await writeFile(file, JSON.stringify({
+    token: { access_token: 'STANDALONE-ACCESS', refresh_token: 'STANDALONE-REFRESH', expiry: new Date(clock + 3600_000).toISOString() },
+    auth_method: 'consumer', id_token_email: 'solo@example.com',
+  }));
+  clock += 20_000;
+  const live = (await collect(true)).accounts[0];
+  assert.equal(live.stale, undefined);
+  assert.equal(live.error, undefined);
+  assert.equal(live.id, first.id);
+});
+
+test('borrowed-client refresh distinguishes revoked logins from mismatched OAuth clients', async (t) => {
+  const f = await fixture(t);
+  await f.profile('profile-a');
+  await f.oauthProfile('profile-b', {
+    token: { access_token: 'EXPIRED', refresh_token: 'OAUTH-REFRESH', expiry: new Date(NOW - 1000).toISOString() },
+    auth_method: 'consumer', id_token_email: 'second@example.com',
+  });
+  const runWith = (oauthError) => createAntigravityCollector({
+    ...f,
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/token')) {
+        if (init.body.get('refresh_token') === 'OAUTH-REFRESH') return Response.json({ error: oauthError }, { status: 400 });
+        return Response.json({ access_token: 'OK', expires_in: 3600 });
+      }
+      if (url.endsWith('/userinfo')) return Response.json({ email: 'first@example.com' });
+      return Response.json(summary(bucket('gemini-5h', 0.5)));
+    },
+  })();
+  const revoked = (await runWith('invalid_grant')).find((a) => a.email === 'second@example.com');
+  assert.match(revoked.error, /Sign in to Antigravity again in T3 Code/);
+  const mismatch = (await runWith('unauthorized_client')).find((a) => a.email === 'second@example.com');
+  assert.match(mismatch.error, /Use this account in T3 Code to refresh it/);
 });
