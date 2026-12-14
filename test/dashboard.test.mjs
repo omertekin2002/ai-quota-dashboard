@@ -2088,7 +2088,7 @@ test('Weekly reserve is disabled, and Plans per day still works, when agentctl d
   assert.equal(page.element('plans-per-day').disabled, false);
 });
 
-// ---------- ChatGPT routing (/api/cliproxy/routing) ----------
+// ---------- Account routing (/api/cliproxy/routing) ----------
 const routingAccount = (id, label, extra = {}) => ({
   id, provider: 'codex', label, plan: 'plus', weight: 1, weightSet: false, disabled: false, needsSignIn: false, resting: false, restAt: null, restReason: null, ...extra,
 });
@@ -2120,15 +2120,16 @@ function routingServer(posts, start = routingOf()) {
 }
 const routingNotes = (page, ids = ['aaaaaa01', 'bbbbbb02']) => ids.map((id) => page.element(`routing-note-${id}`).textContent);
 
-test('the ChatGPT routing panel sits between the quota cards and the pipeline, with every control labelled', () => {
+test('the Account routing panel sits between the quota cards and the pipeline, with every control labelled', () => {
   const panel = html.match(/<section class="workspace" id="routing"[\s\S]*?<\/section>/);
   assert.ok(panel, 'the panel exists');
   assert.ok(html.indexOf('id="legend"') < panel.index && panel.index < html.indexOf('id="pipeline"'));
+  assert.match(panel[0], /<h2 id="routing-title">Account routing<\/h2>/);
   assert.match(panel[0], /<label for="routing-strategy">Mode<\/label>/);
   assert.match(panel[0], /<label class="routing-check"><input type="checkbox" id="routing-affinity"[^>]*> Keep each conversation on one account<\/label>/);
 });
 
-test('ChatGPT routing shows the mode, session affinity and each account’s weight and share of new conversations', async () => {
+test('Account routing shows the mode, session affinity and each account’s weight and share of new conversations', async () => {
   const page = await glancePage({ routing: routingOf() });
   const { element } = page;
   assert.equal(element('routing-meta').textContent, 'Weighted 2:1 · conversations stay on one account');
@@ -2143,12 +2144,13 @@ test('ChatGPT routing shows the mode, session affinity and each account’s weig
   assert.ok(rows.includes('a@example.com<span class="plan">Plus</span>'), rows);
   assert.match(rows, /<label for="routing-weight-aaaaaa01">Weight<\/label><input [^>]*id="routing-weight-aaaaaa01" data-account="aaaaaa01"[^>]*value="2">/);
   assert.match(rows, /id="routing-weight-bbbbbb02"[^>]*value="1">/);
-  assert.ok(!rows.includes('class="badge"'), 'one provider: no provider badges');
+  assert.deepEqual(rows.match(/<h3[^>]*>[^<]*<\/h3>/g), ['<h3 id="routing-group-0">ChatGPT</h3>'], 'the accounts sit under their provider’s name');
+  assert.ok(rows.includes('<ul aria-labelledby="routing-group-0"><li class="routing-account" id="routing-row-aaaaaa01">'), rows);
   assert.deepEqual(routingNotes(page), ['67% of new conversations', '33% of new conversations']);
   assert.equal(element('routing-status').textContent, 'CLIProxyAPI applies a change at once, without a restart');
 });
 
-test('ChatGPT routing previews an edit before saving, and saves only what changed as one JSON request', async () => {
+test('Account routing previews an edit before saving, and saves only what changed as one JSON request', async () => {
   const posts = [];
   const server = routingServer(posts);
   const page = await glancePage({ routing: server.reply });
@@ -2199,7 +2201,7 @@ test('ChatGPT routing previews an edit before saving, and saves only what change
   assert.match(routingNotes(page)[0], /^63% of new conversations · skipped until .+ \(usage limit reached\), so the others take its share$/);
 });
 
-test('ChatGPT routing says why it can’t read or save, and keeps its controls off until it can read', async () => {
+test('Account routing says why it can’t read or save, and keeps its controls off until it can read', async () => {
   const missing = await glancePage(); // a server without the endpoint
   assert.equal(missing.element('routing-strategy').disabled, true);
   assert.equal(missing.element('routing-affinity').disabled, true);
@@ -2211,7 +2213,7 @@ test('ChatGPT routing says why it can’t read or save, and keeps its controls o
   assert.match(unreadable.element('routing-status').textContent, /^Couldn’t read the routing/);
 
   const noKey = await glancePage({ routing: { version: 1, available: false, problem: 'no-key' } });
-  assert.match(noKey.element('routing-status').textContent, /no CLIProxyAPI management key.+README’s “ChatGPT routing” section/);
+  assert.match(noKey.element('routing-status').textContent, /no CLIProxyAPI management key.+README’s “Account routing” section/);
   assert.equal(noKey.element('routing-accounts').innerHTML, '');
 
   const down = await glancePage({ routing: { version: 1, available: false, problem: 'CLIProxyAPI didn’t answer' } });
@@ -2228,7 +2230,7 @@ test('ChatGPT routing says why it can’t read or save, and keeps its controls o
   assert.equal(page.element('routing-strategy').value, 'round-robin', 'the choice stays on screen to try again');
 });
 
-test('ChatGPT routing escapes account names and explains accounts that are off, signed out, resting or from another provider', async () => {
+test('Account routing escapes account names and explains accounts that are off, signed out, resting or from another provider', async () => {
   const page = await glancePage({ routing: routingOf({
     strategy: 'sequential-fill',
     accounts: [
@@ -2242,7 +2244,7 @@ test('ChatGPT routing escapes account names and explains accounts that are off, 
   const rows = page.element('routing-accounts').innerHTML;
   assert.ok(!/<(img|b)[\s>]/.test(rows), rows);
   assert.ok(rows.includes('&lt;img src=x onerror=alert(1)&gt;'));
-  assert.ok(rows.includes('<span class="badge">claude</span>'), 'two providers: each row names its own');
+  assert.deepEqual(rows.match(/<h3[^>]*>[^<]*<\/h3>/g), ['<h3 id="routing-group-0">ChatGPT</h3>', '<h3 id="routing-group-1">Claude</h3>']);
   // A mode this page doesn't know is still offered, under CLIProxyAPI's name for it.
   assert.ok(page.element('routing-strategy').innerHTML.endsWith('<option value="sequential-fill">sequential-fill</option>'));
   assert.equal(page.element('routing-meta').textContent, 'sequential-fill · 1 account not in use · conversations stay on one account');
@@ -2253,12 +2255,52 @@ test('ChatGPT routing escapes account names and explains accounts that are off, 
   // In weighted mode, shares are within each provider, and an account that's turned off gets none.
   page.element('routing-strategy').onchange({ target: { value: 'weighted-round-robin' } });
   assert.deepEqual(routingNotes(page, ['aaaaaa01', 'bbbbbb02', 'cccccc03', 'dddddd04', 'eeeeee05']), [
-    '33% of new conversations', 'Not in use, so it gets no conversations', '33% of new conversations · needs signing in again in CLIProxyAPI',
-    '33% of new conversations · skipped (failing), so the others take its share', '100% of new conversations',
+    '33% of new ChatGPT conversations', 'Not in use, so it gets no conversations', '33% of new ChatGPT conversations · needs signing in again in CLIProxyAPI',
+    '33% of new ChatGPT conversations · skipped (failing), so the others take its share', '100% of new Claude conversations',
   ]);
 });
 
-test('ChatGPT routing: Use turns an account off or on, weight 0 leaves it out of Weighted mode, and one account always stays in use', async () => {
+test('Account routing lists each provider’s accounts under its name, with a weight ratio of its own', async () => {
+  // As CLIProxyAPI lists them: by credential file name, so a Claude account comes before the ChatGPT ones.
+  const accounts = [
+    routingAccount('cccccc01', 'claude@example.com', { provider: 'claude', plan: null }),
+    routingAccount('aaaaaa01', 'a@example.com'),
+    routingAccount('aaaaaa02', 'b@example.com', { weight: 2, weightSet: true }),
+    routingAccount('aaaaaa03', 'c@example.com', { weight: 2, weightSet: true }),
+  ];
+  const page = await glancePage({ routing: routingOf({ sessionAffinity: false, accounts }) });
+  const { element } = page;
+  // The lone Claude account's weight is no part of the ChatGPT accounts' ratio, and has none of its own.
+  assert.equal(element('routing-meta').textContent, 'Weighted · ChatGPT 1:2:2 · every request routed on its own');
+  const rows = element('routing-accounts').innerHTML;
+  const order = ['>ChatGPT</h3>', 'routing-row-aaaaaa01', 'routing-row-aaaaaa02', 'routing-row-aaaaaa03', '>Claude</h3>', 'routing-row-cccccc01'].map((part) => rows.indexOf(part));
+  assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `providers in name order, each with its own accounts: ${order}`);
+  assert.equal(rows.match(/<li class="routing-group">/g).length, 2);
+  assert.ok(!rows.includes('class="badge"'), 'the heading names the provider, so no row repeats it');
+  assert.deepEqual(routingNotes(page, ['aaaaaa01', 'aaaaaa02', 'aaaaaa03', 'cccccc01']), [
+    '20% of new ChatGPT conversations', '40% of new ChatGPT conversations', '40% of new ChatGPT conversations', '100% of new Claude conversations',
+  ]);
+  // Turning the only Claude account off is refused, however many ChatGPT accounts stay in use.
+  setUse(page, 'cccccc01', false);
+  assert.equal(element('routing-status').textContent, 'Keep at least one Claude account in use: with none, every request to it fails');
+
+  // Two providers with several accounts each: a ratio for each, and only for accounts in use.
+  const both = await glancePage({ routing: routingOf({ accounts: [
+    ...accounts, routingAccount('cccccc02', 'claude2@example.com', { provider: 'claude', plan: null, weight: 3, weightSet: true }),
+    routingAccount('aaaaaa04', 'd@example.com', { weight: 9, weightSet: true, disabled: true }),
+  ] }) });
+  assert.equal(both.element('routing-meta').textContent, 'Weighted · ChatGPT 1:2:2 · Claude 1:3 · 1 account not in use · conversations stay on one account');
+
+  // A provider this page has no name for shows under CLIProxyAPI's, escaped; other modes show no ratio.
+  const other = await glancePage({ routing: routingOf({ strategy: 'round-robin', accounts: [
+    routingAccount('aaaaaa01', 'a@example.com'), routingAccount('dddddd01', 'x@example.com', { provider: '<i>qwen' }), routingAccount('eeeeee01', 'y@example.com', { provider: 'toString' }),
+  ] }) });
+  assert.deepEqual(other.element('routing-accounts').innerHTML.match(/<h3[^>]*>[^<]*<\/h3>/g),
+    ['<h3 id="routing-group-0">&lt;i&gt;qwen</h3>', '<h3 id="routing-group-1">ChatGPT</h3>', '<h3 id="routing-group-2">toString</h3>']);
+  assert.equal(other.element('routing-meta').textContent, 'Round-robin · conversations stay on one account');
+});
+
+test('Account routing: Use turns an account off or on, weight 0 leaves it out of Weighted mode, and one account always stays in use', async () => {
   const posts = [];
   const page = await glancePage({ routing: routingServer(posts).reply });
   const { element } = page;

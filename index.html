@@ -697,7 +697,10 @@
   .routing-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--primary); }
   .routing-check input:disabled { cursor: not-allowed; }
   .routing-hint { margin: 6px 0 0; font-size: 12px; color: var(--muted-foreground); }
-  .routing-accounts { list-style: none; margin: 14px 0 0; padding: 0; }
+  .routing-accounts, .routing-group ul { list-style: none; margin: 14px 0 0; padding: 0; }
+  .routing-group + .routing-group { margin-top: 18px; }
+  .routing-group h3 { margin: 0; font-size: 13px; font-weight: 600; letter-spacing: -0.01em; color: var(--foreground); }
+  .routing-group ul { margin-top: 7px; }
   .routing-account {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
@@ -922,7 +925,7 @@
   </div>
   <section class="workspace" id="routing" aria-labelledby="routing-title">
     <div class="workspace-head">
-      <h2 id="routing-title">ChatGPT routing</h2>
+      <h2 id="routing-title">Account routing</h2>
       <div class="workspace-meta" id="routing-meta">Loading…</div>
     </div>
     <form class="routing-form" id="routing-form" novalidate>
@@ -1834,8 +1837,10 @@
     };
   }
 
-  // ---------- ChatGPT routing (/api/cliproxy/routing, through CLIProxyAPI's management API) ----------
-  // How CLIProxyAPI shares new conversations between the ChatGPT accounts signed in to it. The form keeps what's chosen
+  // ---------- Account routing (/api/cliproxy/routing, through CLIProxyAPI's management API) ----------
+  // How CLIProxyAPI shares new conversations between the accounts signed in to it, whichever provider they're from.
+  // Each provider is a pool of its own (a request for a Claude model only goes to a Claude account), so the accounts
+  // are listed under their provider and shares and ratios are worked out within it. The form keeps what's chosen
   // but not saved in `routingDraft`, so the minute-by-minute reload only redraws the inputs while nothing is pending.
   let routing = null; // the last reading; false when none has loaded
   // { strategy?, sessionAffinity?, weights: { <account id>: typed text }, enabled: { <account id>: boolean } } while there are edits
@@ -1853,6 +1858,17 @@
   const routingReadable = (r) => r?.version === 1 && (r.available === false
     || (r.available === true && typeof r.strategy === 'string' && Array.isArray(r.strategies) && Array.isArray(r.accounts) && Number.isInteger(r.maxWeight)));
   const PROVIDER_NAMES = { codex: 'ChatGPT', claude: 'Claude', gemini: 'Gemini', antigravity: 'Antigravity' };
+  // A provider this page doesn't know shows under CLIProxyAPI's name for it.
+  const providerName = (p) => (Object.hasOwn(PROVIDER_NAMES, p) ? PROVIDER_NAMES[p] : String(p));
+  // The reading's accounts under their provider, providers in name order and accounts in CLIProxyAPI's order.
+  function routingGroups() {
+    const groups = new Map();
+    for (const a of routing.accounts) {
+      if (!groups.has(a.provider)) groups.set(a.provider, { name: providerName(a.provider), accounts: [] });
+      groups.get(a.provider).accounts.push(a);
+    }
+    return [...groups.values()].sort((x, y) => x.name.localeCompare(y.name));
+  }
   // What the form shows: the draft over the reading.
   function routingChosen() {
     const r = routing || {};
@@ -1878,7 +1894,7 @@
     for (const a of routing.accounts) { saved.enabled[a.id] = !a.disabled; saved.weights[a.id] = String(a.weight); }
     const has = (c) => new Set(routing.accounts.filter((a) => routingUsable(a, c)).map((a) => a.provider));
     const now = has(chosen);
-    return [...has(saved)].filter((p) => !now.has(p)).map((p) => PROVIDER_NAMES[p] || p);
+    return [...has(saved)].filter((p) => !now.has(p)).map(providerName);
   }
   // The share of new conversations each account gets in the chosen mode, among the accounts of its provider in use.
   // Missing where it depends on more than the settings (fill first) or a weight isn't a valid number yet.
@@ -1895,12 +1911,13 @@
     }
     return shares;
   }
-  function routingNote(a, share, chosen) {
+  // `of` names the account's provider when the panel lists more than one, so a share says whose conversations it's of.
+  function routingNote(a, share, chosen, of = '') {
     if (!chosen.enabled[a.id]) return { text: 'Not in use, so it gets no conversations', level: '' };
     const parts = [];
     const zero = routingWeight(chosen.weights[a.id]) === 0;
     if (zero && chosen.strategy === 'weighted-round-robin') parts.push('Weight 0, so it gets no new conversations');
-    else if (share != null) parts.push(`${share}% of new conversations`);
+    else if (share != null) parts.push(`${share}% of new ${of ? `${of} ` : ''}conversations`);
     if (zero && chosen.strategy !== 'weighted-round-robin') parts.push('a weight of 0 only counts in Weighted mode');
     if (a.needsSignIn) return { text: [...parts, 'needs signing in again in CLIProxyAPI'].join(' · '), level: 'warning' };
     if (a.resting) {
@@ -1932,7 +1949,7 @@
     if (!ok) {
       const problem = routing === null ? null
         : routing === false ? 'Couldn’t read the routing from the dashboard server. Retrying every minute.'
-        : routing.problem === 'no-key' ? 'The dashboard has no CLIProxyAPI management key, so it can’t read or change the routing. The README’s “ChatGPT routing” section says how to add one.'
+        : routing.problem === 'no-key' ? 'The dashboard has no CLIProxyAPI management key, so it can’t read or change the routing. The README’s “Account routing” section says how to add one.'
         : `${routing.problem || 'CLIProxyAPI didn’t answer'}. Retrying every minute.`;
       $('routing-meta').innerHTML = problem ? '<span class="warning">Unavailable</span>' : 'Loading…';
       status.className = `settings-status${problem ? ' warning' : ''}`;
@@ -1960,31 +1977,43 @@
     const accounts = routing.accounts;
     const shares = routingShares(chosen);
     const stranded = routingStranded(chosen);
-    const providers = new Set(accounts.map((a) => a.provider));
+    const groups = routingGroups(), several = groups.length > 1;
     const ids = accounts.map((a) => a.id).join(' ');
     // Redraw the rows when the accounts change or nothing is pending; otherwise only their notes, so typing is kept.
     if (ids !== routingRows || !routingDraft) {
-      list.innerHTML = accounts.length ? accounts.map((a) => `<li class="routing-account" id="routing-row-${a.id}">
-          <div class="name">${esc(a.label)}${a.plan ? `<span class="plan">${esc(a.plan.replace(/^./, (c) => c.toUpperCase()))}</span>` : ''}${providers.size > 1 ? `<span class="badge">${esc(a.provider)}</span>` : ''}</div>
+      const row = (a) => `<li class="routing-account" id="routing-row-${a.id}">
+          <div class="name">${esc(a.label)}${a.plan ? `<span class="plan">${esc(a.plan.replace(/^./, (c) => c.toUpperCase()))}</span>` : ''}</div>
           <div class="note" id="routing-note-${a.id}"></div>
           <div class="routing-controls">
             <label class="routing-check"><input type="checkbox" id="routing-use-${a.id}" data-use="${a.id}"${chosen.enabled[a.id] ? ' checked' : ''} aria-describedby="routing-note-${a.id}"> Use</label>
             <span class="routing-weight"><label for="routing-weight-${a.id}">Weight</label><input class="routing-field" id="routing-weight-${a.id}" data-account="${a.id}" type="number" inputmode="numeric" min="0" max="${routing.maxWeight}" step="1" value="${esc(chosen.weights[a.id])}"${chosen.enabled[a.id] ? '' : ' disabled'}></span>
           </div>
+        </li>`;
+      list.innerHTML = groups.length ? groups.map((g, i) => `<li class="routing-group">
+          <h3 id="routing-group-${i}">${esc(g.name)}</h3>
+          <ul aria-labelledby="routing-group-${i}">${g.accounts.map(row).join('')}</ul>
         </li>`).join('') : '<li class="routing-account"><div class="note">No accounts are signed in to CLIProxyAPI.</div></li>';
       routingRows = ids;
     }
-    for (const a of accounts) {
-      const note = routingNote(a, shares[a.id], chosen), el = $(`routing-note-${a.id}`);
-      el.className = `note ${note.level}`;
-      el.textContent = note.text.replace(/^./, (c) => c.toUpperCase());
-      $(`routing-row-${a.id}`).className = `routing-account${chosen.enabled[a.id] ? '' : ' off'}`;
-      $(`routing-weight-${a.id}`).disabled = !chosen.enabled[a.id];
+    for (const g of groups) {
+      for (const a of g.accounts) {
+        const note = routingNote(a, shares[a.id], chosen, several ? g.name : ''), el = $(`routing-note-${a.id}`);
+        el.className = `note ${note.level}`;
+        el.textContent = note.text.replace(/^./, (c) => c.toUpperCase());
+        $(`routing-row-${a.id}`).className = `routing-account${chosen.enabled[a.id] ? '' : ' off'}`;
+        $(`routing-weight-${a.id}`).disabled = !chosen.enabled[a.id];
+      }
     }
 
-    const on = accounts.filter((a) => !a.disabled), off = accounts.length - on.length;
-    const ratio = routing.strategy === 'weighted-round-robin' && on.length > 1 ? ` ${on.map((a) => a.weight).join(':')}` : '';
-    $('routing-meta').textContent = [`${routingModeLabel(routing.strategy)}${ratio}`, off ? `${plural(off, 'account')} not in use` : '',
+    const off = accounts.filter((a) => a.disabled).length;
+    // Weights are shared out within a provider, so each provider with more than one account in use has its own
+    // ratio, named when the panel lists several providers.
+    const ratios = routing.strategy !== 'weighted-round-robin' ? [] : groups.map((g) => {
+      const on = g.accounts.filter((a) => !a.disabled);
+      return on.length > 1 ? `${several ? `${g.name} ` : ''}${on.map((a) => a.weight).join(':')}` : '';
+    }).filter(Boolean);
+    const mode = routingModeLabel(routing.strategy);
+    $('routing-meta').textContent = [...(several ? [mode, ...ratios] : [[mode, ...ratios].join(' ')]), off ? `${plural(off, 'account')} not in use` : '',
       routing.sessionAffinity ? 'conversations stay on one account' : 'every request routed on its own'].filter(Boolean).join(' · ');
     const changes = routingDraft ? routingChanges() : null;
     const pending = changes && (changes.error || Object.keys(changes.body).length);

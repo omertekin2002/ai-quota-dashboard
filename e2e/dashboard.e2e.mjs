@@ -121,21 +121,24 @@ function fakeCliproxy(state, calls) {
     const route = new URL(url).pathname.replace('/v8/management', '');
     const body = init.body === undefined ? undefined : JSON.parse(init.body);
     const c = state.cliproxy;
+    // Credential files as CLIProxyAPI names them; only a ChatGPT account reports a plan.
+    const provider = (a) => a.provider || 'codex';
+    const file = (a) => (provider(a) === 'codex' ? `codex-${a.email}-plus.json` : `${provider(a)}-${a.email}.json`);
     if (init.headers?.Authorization !== 'Bearer e2e-management-key') return reply(401, {});
     if (init.method !== 'GET') calls.cliproxy.push([init.method, route, body]);
     if (route === '/config/routing') return reply(200, { strategy: c.strategy, 'session-affinity': c.affinity, 'session-affinity-ttl': '1h' });
     if (route === '/credentials') {
       return reply(200, { files: c.accounts.map((a) => ({
-        name: `codex-${a.email}-plus.json`, auth_index: a.id, provider: 'codex', label: a.email, email: a.email, disabled: !!a.disabled,
+        name: file(a), auth_index: a.id, provider: provider(a), label: a.email, email: a.email, disabled: !!a.disabled,
         unavailable: !!a.restingUntil, next_retry_after: a.restingUntil ? new Date(a.restingUntil).toISOString() : undefined,
-        status_message: a.restingUntil ? JSON.stringify({ error: { type: 'usage_limit_reached' } }) : '', quota: { signals: { 'X-Codex-Plan-Type': 'plus' } },
+        status_message: a.restingUntil ? JSON.stringify({ error: { type: 'usage_limit_reached' } }) : '', quota: { signals: provider(a) === 'codex' ? { 'X-Codex-Plan-Type': 'plus' } : {} },
         ...(a.weight !== undefined ? { weight: a.weight } : {}),
       })) });
     }
     if (route === '/config/routing/strategy') return (c.strategy = body, reply(200, { status: 'ok' }));
     if (route === '/config/routing/session-affinity') return (c.affinity = body, reply(200, { status: 'ok' }));
-    if (route === '/credentials/status') return (c.accounts.find((a) => `codex-${a.email}-plus.json` === body.name).disabled = body.disabled, reply(200, { status: 'ok' }));
-    if (route === '/credentials/fields') return (c.accounts.find((a) => `codex-${a.email}-plus.json` === body.name).weight = body.weight, reply(200, { status: 'ok' }));
+    if (route === '/credentials/status') return (c.accounts.find((a) => file(a) === body.name).disabled = body.disabled, reply(200, { status: 'ok' }));
+    if (route === '/credentials/fields') return (c.accounts.find((a) => file(a) === body.name).weight = body.weight, reply(200, { status: 'ok' }));
     return reply(404, {});
   };
 }
@@ -880,10 +883,12 @@ test('Plans per day: another site’s page can’t change the cap through the ow
   expect(dash.calls.agentctl.filter((a) => a[0] === 'set')).toEqual([]);
 });
 
-test('ChatGPT routing: see each account’s share, preview an edit, and save a new mode and weight, without sideways scroll', async ({ page, dash }) => {
+test('Account routing: see each account’s share, preview an edit, and save a new mode and weight, without sideways scroll', async ({ page, dash }) => {
   await dash.open();
   const [a, b] = ['5f96784e7e4ea919', '4087c18bc05c19f4'];
   const status = page.locator('#routing-status');
+  await expect(page.getByRole('heading', { name: 'Account routing' })).toBeVisible();
+  await expect(page.locator('#routing-accounts h3')).toHaveText(['ChatGPT']);
   await expect(page.locator('#routing-meta')).toHaveText('Weighted 2:1 · conversations stay on one account');
   await expect(page.getByLabel('Mode')).toHaveValue('weighted-round-robin');
   await expect(page.getByLabel('Keep each conversation on one account')).toBeChecked();
@@ -929,7 +934,7 @@ test('ChatGPT routing: see each account’s share, preview an edit, and save a n
   expect(dash.calls.cliproxy).toHaveLength(3);
 });
 
-test('ChatGPT routing: turn an account off with Use, can’t turn off the last one, and turn it back on with weight 0', async ({ page, dash }) => {
+test('Account routing: turn an account off with Use, can’t turn off the last one, and turn it back on with weight 0', async ({ page, dash }) => {
   await dash.open();
   const [a, b] = ['5f96784e7e4ea919', '4087c18bc05c19f4'];
   const status = page.locator('#routing-status');
@@ -963,5 +968,39 @@ test('ChatGPT routing: turn an account off with Use, can’t turn off the last o
     ['PATCH', '/credentials/status', { name: 'codex-second@example.com-plus.json', disabled: false }],
     ['PATCH', '/credentials/fields', { name: 'codex-second@example.com-plus.json', weight: 0 }],
   ]);
+  await expectNoSideScroll(page);
+});
+
+test('Account routing: a Claude account sits under its own heading, apart from the ChatGPT accounts’ shares and ratio, without sideways scroll', async ({ page, dash }) => {
+  const [a, b, claude] = ['5f96784e7e4ea919', '4087c18bc05c19f4', 'c1a0de5f96784e7e'];
+  // First, as CLIProxyAPI lists it: its credential file sorts before the ChatGPT ones.
+  dash.state.cliproxy.accounts.unshift({ id: claude, email: 'a-rather-long-address.for-the-phone-layout@example.com', provider: 'claude' });
+  await dash.open();
+  await expect(page.locator('#routing-meta')).toHaveText('Weighted · ChatGPT 2:1 · conversations stay on one account');
+  await expect(page.locator('#routing-accounts h3')).toHaveText(['ChatGPT', 'Claude']);
+  // Each provider's list holds its own accounts and is named by its heading.
+  await expect(page.getByRole('list', { name: 'ChatGPT' }).locator('.routing-account')).toHaveCount(2);
+  await expect(page.getByRole('list', { name: 'Claude' }).locator('.routing-account')).toHaveCount(1);
+  await expect(page.getByRole('list', { name: 'Claude' }).locator(`#routing-row-${claude}`)).toBeVisible();
+  await expect(page.locator(`#routing-note-${a}`)).toHaveText(/^67% of new ChatGPT conversations/);
+  await expect(page.locator(`#routing-note-${b}`)).toHaveText('33% of new ChatGPT conversations');
+  await expect(page.locator(`#routing-note-${claude}`)).toHaveText('100% of new Claude conversations');
+  await expectNoSideScroll(page);
+
+  // The only Claude account can't be turned off, with ChatGPT accounts still in use; one of those can.
+  const status = page.locator('#routing-status');
+  await page.locator(`#routing-use-${claude}`).uncheck();
+  await expect(status).toHaveText('Keep at least one Claude account in use: with none, every request to it fails');
+  await page.locator('#routing-save').click();
+  expect(dash.calls.cliproxy).toEqual([]);
+  const refused = await page.request.post(`${dash.origin}/api/cliproxy/routing`, { headers: { Origin: dash.origin, 'Content-Type': 'application/json' }, data: { enabled: { [claude]: false } } });
+  expect(refused.status()).toBe(400);
+  expect(dash.calls.cliproxy).toEqual([]);
+  await page.locator(`#routing-use-${claude}`).check();
+  await page.locator(`#routing-use-${b}`).uncheck();
+  await page.locator('#routing-save').click();
+  await expect(status).toHaveText('Saved · CLIProxyAPI uses it for new conversations from now on');
+  await expect(page.locator('#routing-meta')).toHaveText('Weighted · 1 account not in use · conversations stay on one account');
+  expect(dash.calls.cliproxy).toEqual([['PATCH', '/credentials/status', { name: 'codex-second@example.com-plus.json', disabled: true }]]);
   await expectNoSideScroll(page);
 });
